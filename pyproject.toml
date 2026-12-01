@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-plugin-adb-tunnel"
+version = "0.1.0"
+description = "Hermes Agent plugin for low-power, zero-sshd, QR-paired Reverse SSH ADB tunnels to non-root Android devices."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [
+  { name = "Nishikawa Daisaku" }
+]
+keywords = ["hermes-agent", "hermes-plugin", "android", "adb", "reverse-ssh", "shizuku"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Embedded Systems",
+  "Topic :: System :: Networking",
+]
+dependencies = [
+  "cryptography>=42.0.0",
+  "segno>=1.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+hermes-adb-tunnel = "hermes_plugin_adb_tunnel.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["hermes_plugin_adb_tunnel*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

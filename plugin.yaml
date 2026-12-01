@@ -1,0 +1,53 @@
+manifest_version: 2
+name: adb-tunnel
+label: ADB Reverse SSH Tunnel
+version: 0.1.0
+description: Reverse SSH target server and QR pairing for non-root Android ADB access.
+author: Nishikawa Daisaku
+license: Apache-2.0
+kind: standalone
+tags:
+  - android
+  - adb
+  - reverse-ssh
+  - tunnel
+python_dependencies:
+  - cryptography>=42.0.0
+  - segno>=1.6.0
+provides_tools:
+  - adb_tunnel_status
+  - adb_tunnel_pair
+  - adb_tunnel_revoke
+config_schema:
+  listen_host:
+    type: string
+    default: ""
+    description: "Bind address for the Reverse SSH target server (empty binds all interfaces)."
+  listen_port:
+    type: integer
+    default: 2222
+    description: "TCP port for the Reverse SSH target server."
+  public_endpoint:
+    type: string
+    default: ""
+    description: "Public host:port embedded in pairing QR codes."
+  port_range_start:
+    type: integer
+    default: 15401
+    description: "First local loopback port allocated to paired devices."
+  port_range_end:
+    type: integer
+    default: 15499
+    description: "Last local loopback port allocated to paired devices."
+  keepalive_interval:
+    type: integer
+    default: 55
+    description: "Server keepalive interval in seconds."
+  keepalive_timeout:
+    type: integer
+    default: 20
+    description: "Keepalive reply timeout in seconds."
+  auto_start:
+    type: boolean
+    default: true
+    description: "Automatically start the target server on plugin load."
