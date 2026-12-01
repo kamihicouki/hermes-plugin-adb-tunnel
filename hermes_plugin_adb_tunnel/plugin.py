@@ -79,6 +79,15 @@ def register(ctx: Any) -> None:
     async def _run_server() -> None:
         try:
             await server.start()
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (48, 98):  # EADDRINUSE (macOS / Linux)
+                logger.info(
+                    "Hermes ADB tunnel port %s:%d already served externally; running plugin in client/control mode",
+                    cfg.listen_host,
+                    cfg.listen_port,
+                )
+            else:
+                logger.exception("Failed to start Hermes ADB tunnel server")
         except Exception:
             logger.exception("Failed to start Hermes ADB tunnel server")
 
@@ -189,9 +198,14 @@ def register(ctx: Any) -> None:
         return json.dumps(server.status_snapshot(label=label), ensure_ascii=False, indent=2)
 
     ctx.register_command(
-        "adb-tunnel",
+        "adb_tunnel",
         slash_handler,
         description="Manage Reverse SSH ADB tunnels (status [label] | pair [label] | resolve <label>).",
+    )
+    ctx.register_command(
+        "adb-tunnel",
+        slash_handler,
+        description="Alias for /adb_tunnel.",
     )
 
     # --- CLI Command (hermes adb-tunnel ...) ---
