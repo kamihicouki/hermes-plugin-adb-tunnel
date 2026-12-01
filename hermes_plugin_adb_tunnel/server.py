@@ -491,10 +491,11 @@ class SshTunnelSession(asyncio.BufferedProtocol):
         user_str = username.decode("utf-8", errors="strict")
         is_pairing = user_str.startswith("pair:")
         pair_token = user_str[5:] if is_pairing else ""
+        client_ip = self._peer.rsplit(":", 1)[0] if ":" in self._peer else self._peer
 
         if not has_sig:
             if is_pairing:
-                if self._server.pairing.validate_token(pair_token, consume=False) is None:
+                if self._server.pairing.validate_token(pair_token, consume=False, client_ip=client_ip) is None:
                     self._send_userauth_failure()
                     return
             else:
@@ -516,7 +517,7 @@ class SshTunnelSession(asyncio.BufferedProtocol):
             return
 
         if is_pairing:
-            label = self._server.pairing.validate_token(pair_token, consume=True)
+            label = self._server.pairing.validate_token(pair_token, consume=True, client_ip=client_ip)
             if label is None:
                 self._send_userauth_failure()
                 return
@@ -849,9 +850,12 @@ class AdbTunnelServer:
             await slot.stop()
         return rec is not None
 
-    def status_snapshot(self) -> dict[str, Any]:
+    def status_snapshot(self, *, label: str = "") -> dict[str, Any]:
+        filter_key = label.strip().lower()
         devices = []
         for dev in self.store.list_devices():
+            if filter_key and dev.label.strip().lower() != filter_key and dev.device_id != label.strip():
+                continue
             slot = self._slots.get(dev.device_id)
             online = slot is not None and slot.active_session is not None
             devices.append(

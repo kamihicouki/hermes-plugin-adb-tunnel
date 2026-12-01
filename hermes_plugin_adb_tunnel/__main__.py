@@ -33,14 +33,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="Run the Reverse SSH target server in the foreground")
-    sub.add_parser("list", help="List paired devices and assigned loopback ports")
+    p_list = sub.add_parser("list", help="List paired devices and assigned loopback ports")
+    p_list.add_argument("--label", default="", help="Optional device label or device_id filter")
     p_pair = sub.add_parser("pair", help="Issue a one-time pairing token and print QR code")
     p_pair.add_argument("--label", default="")
     p_pair.add_argument("--endpoint", default="")
     p_pair.add_argument("--ttl", type=int, default=300)
     p_pair.add_argument("--svg-out", default="", help="Optional path to save QR as SVG")
     p_pair.add_argument("--json", action="store_true", dest="as_json")
-    p_rev = sub.add_parser("revoke", help="Revoke a paired device by device_id")
+    p_res = sub.add_parser("resolve", help="Resolve device label or device_id to 127.0.0.1:<port>")
+    p_res.add_argument("target")
+    p_rev = sub.add_parser("revoke", help="Revoke a paired device by device_id or label")
     p_rev.add_argument("device_id")
     return p
 
@@ -89,7 +92,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "list":
-        print(json.dumps(server.status_snapshot(), ensure_ascii=False, indent=2))
+        print(json.dumps(server.status_snapshot(label=args.label), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "resolve":
+        rec = server.store.resolve_device(args.target)
+        if rec is None:
+            return 1
+        print(f"127.0.0.1:{rec.assigned_port}")
         return 0
 
     if args.command == "pair":
@@ -126,8 +136,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "revoke":
-        rec = server.store.revoke_device(args.device_id)
-        print(json.dumps({"revoked": rec is not None, "device_id": args.device_id}))
+        resolved = server.store.resolve_device(args.device_id)
+        target_id = resolved.device_id if resolved is not None else args.device_id
+        rec = server.store.revoke_device(target_id)
+        print(json.dumps({"revoked": rec is not None, "device_id": target_id}))
         return 0 if rec is not None else 1
 
     return 1

@@ -31,11 +31,11 @@ class PairingTokenRecord:
 
 
 class PairingManager:
-    """Issues short-lived, single-use 128-bit pairing tokens with brute-force rate limiting."""
+    """Issues short-lived, single-use 144-bit pairing tokens with per-IP brute-force rate limiting."""
 
     def __init__(self, state_dir: Path) -> None:
         self.tokens_path = state_dir / "pairing-tokens.json"
-        self._failure_timestamps: list[float] = []
+        self._failures_by_ip: dict[str, list[float]] = {}
 
     @staticmethod
     def _hash_token(token: str) -> str:
@@ -82,21 +82,30 @@ class PairingManager:
         self._save(items)
         return token, expires_at
 
-    def _is_rate_limited(self, now: float) -> bool:
+    def _is_rate_limited(self, client_ip: str, now: float) -> bool:
         cutoff = now - FAILURE_WINDOW_SECONDS
-        self._failure_timestamps = [ts for ts in self._failure_timestamps if ts >= cutoff]
-        return len(self._failure_timestamps) >= MAX_PAIRING_FAILURES_PER_WINDOW
+        recent = [ts for ts in self._failures_by_ip.get(client_ip, []) if ts >= cutoff]
+        if recent:
+            self._failures_by_ip[client_ip] = recent
+        else:
+            self._failures_by_ip.pop(client_ip, None)
+        if len(self._failures_by_ip) > 256:
+            stale = [ip for ip, lst in self._failures_by_ip.items() if not lst or lst[-1] < cutoff]
+            for ip in stale:
+                self._failures_by_ip.pop(ip, None)
+        return len(recent) >= MAX_PAIRING_FAILURES_PER_WINDOW
 
-    def _record_failure(self, now: float) -> None:
-        self._failure_timestamps.append(now)
+    def _record_failure(self, client_ip: str, now: float) -> None:
+        self._failures_by_ip.setdefault(client_ip, []).append(now)
 
-    def validate_token(self, token: str, *, consume: bool = False) -> str | None:
+    def validate_token(self, token: str, *, consume: bool = False, client_ip: str = "global") -> str | None:
         """Return label if token is valid; optionally consume atomically. None if invalid/expired."""
         now = time.time()
-        if self._is_rate_limited(now):
+        ip_key = (client_ip or "global").strip() or "global"
+        if self._is_rate_limited(ip_key, now):
             return None
         if not token or len(token) < 16 or len(token) > 128 or not token.isascii():
-            self._record_failure(now)
+            self._record_failure(ip_key, now)
             return None
 
         candidate_hash = self._hash_token(token)
@@ -113,7 +122,7 @@ class PairingManager:
                 break
 
         if matched_idx is None:
-            self._record_failure(now)
+            self._record_failure(ip_key, now)
             return None
 
         label = str(items[matched_idx].get("label", ""))

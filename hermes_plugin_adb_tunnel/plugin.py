@@ -99,7 +99,8 @@ def register(ctx: Any) -> None:
 
     # --- Agent Tools ---
     def tool_status(args: dict[str, Any], **_kw: Any) -> str:
-        return json.dumps(server.status_snapshot(), ensure_ascii=False, indent=2)
+        label = str(args.get("label", "") or "")
+        return json.dumps(server.status_snapshot(label=label), ensure_ascii=False, indent=2)
 
     def tool_pair(args: dict[str, Any], **_kw: Any) -> str:
         label = str(args.get("label", "") or "")
@@ -109,9 +110,11 @@ def register(ctx: Any) -> None:
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     def tool_revoke(args: dict[str, Any], **_kw: Any) -> str:
-        device_id = str(args.get("device_id", "") or "").strip()
-        if not device_id:
+        target = str(args.get("device_id", "") or "").strip()
+        if not target:
             return json.dumps({"revoked": False, "error": "device_id is required"})
+        resolved = server.store.resolve_device(target)
+        device_id = resolved.device_id if resolved is not None else target
         rec = server.store.revoke_device(device_id)
         try:
             loop = asyncio.get_running_loop()
@@ -128,7 +131,12 @@ def register(ctx: Any) -> None:
         schema={
             "name": "adb_tunnel_status",
             "description": "Show Reverse SSH ADB tunnel server status and paired Android devices (127.0.0.1:<port>).",
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "Optional device label or device_id to filter."},
+                },
+            },
         },
         handler=tool_status,
     )
@@ -174,22 +182,29 @@ def register(ctx: Any) -> None:
             label = parts[1] if len(parts) > 1 else ""
             res = _format_pair_output(server, label=label)
             return f"Endpoint: {res['endpoint']}\nURI: {res['pairing_uri']}\n\n{res['qr_terminal']}"
-        return json.dumps(server.status_snapshot(), ensure_ascii=False, indent=2)
+        if sub == "resolve" and len(parts) > 1:
+            rec = server.store.resolve_device(parts[1])
+            return f"127.0.0.1:{rec.assigned_port}" if rec is not None else f"Device not found: {parts[1]}"
+        label = parts[1] if len(parts) > 1 else ""
+        return json.dumps(server.status_snapshot(label=label), ensure_ascii=False, indent=2)
 
     ctx.register_command(
         "adb-tunnel",
         slash_handler,
-        description="Manage Reverse SSH ADB tunnels (status | pair [label]).",
+        description="Manage Reverse SSH ADB tunnels (status [label] | pair [label] | resolve <label>).",
     )
 
     # --- CLI Command (hermes adb-tunnel ...) ---
     def _setup_cli(parser: Any) -> None:
         sub = parser.add_subparsers(dest="adb_tunnel_cmd")
-        sub.add_parser("status", help="Show tunnel status and paired devices")
+        p_st = sub.add_parser("status", help="Show tunnel status and paired devices")
+        p_st.add_argument("--label", default="")
         p_pair = sub.add_parser("pair", help="Issue a one-time QR pairing token")
         p_pair.add_argument("--label", default="")
         p_pair.add_argument("--endpoint", default="")
         p_pair.add_argument("--ttl", type=int, default=300)
+        p_res = sub.add_parser("resolve", help="Resolve device label or ID to 127.0.0.1:<port>")
+        p_res.add_argument("target")
         p_rev = sub.add_parser("revoke", help="Revoke a paired device")
         p_rev.add_argument("device_id")
 
@@ -206,11 +221,18 @@ def register(ctx: Any) -> None:
             print(f"Endpoint: {res['endpoint']}")
             print(f"Host Key: {res['host_fingerprint']}")
             print(f"URI:      {res['pairing_uri']}")
+        elif cmd == "resolve":
+            rec = server.store.resolve_device(args.target)
+            if rec is None:
+                raise SystemExit(1)
+            print(f"127.0.0.1:{rec.assigned_port}")
         elif cmd == "revoke":
-            ok = server.store.revoke_device(args.device_id) is not None
-            print(json.dumps({"revoked": ok, "device_id": args.device_id}))
+            resolved = server.store.resolve_device(args.device_id)
+            target_id = resolved.device_id if resolved is not None else args.device_id
+            ok = server.store.revoke_device(target_id) is not None
+            print(json.dumps({"revoked": ok, "device_id": target_id}))
         else:
-            print(json.dumps(server.status_snapshot(), ensure_ascii=False, indent=2))
+            print(json.dumps(server.status_snapshot(label=getattr(args, "label", "")), ensure_ascii=False, indent=2))
 
     ctx.register_cli_command(
         "adb-tunnel",

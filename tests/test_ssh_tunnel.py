@@ -60,9 +60,16 @@ def test_pairing_token_single_use(tmp_path: Path):
     assert qs["hk"] == ["A" * 43]
     assert qs["tk"] == [token]
 
-    assert pm.validate_token("wrong-token-1234567890", consume=True) is None
-    assert pm.validate_token(token, consume=True) == "pixel"
-    assert pm.validate_token(token, consume=True) is None
+    assert pm.validate_token("wrong-token-1234567890", consume=True, client_ip="10.0.0.1") is None
+    assert pm.validate_token(token, consume=True, client_ip="10.0.0.1") == "pixel"
+    assert pm.validate_token(token, consume=True, client_ip="10.0.0.1") is None
+
+    # Per-IP rate limit isolation: IP A hitting limit must not block IP B
+    tok2, _ = pm.create_token(label="second", ttl_seconds=60)
+    for _ in range(10):
+        assert pm.validate_token("bad-token-1234567890", consume=True, client_ip="10.0.0.2") is None
+    assert pm.validate_token(tok2, consume=True, client_ip="10.0.0.2") is None
+    assert pm.validate_token(tok2, consume=True, client_ip="10.0.0.3") == "second"
 
 
 def test_state_store_device_registration_and_revocation(tmp_path: Path):
@@ -72,6 +79,8 @@ def test_state_store_device_registration_and_revocation(tmp_path: Path):
     rec = store.register_device(pubkey_wire=wire, label="test-phone")
     assert rec.assigned_port == 15450
     assert store.get_by_pubkey(wire) is not None
+    assert store.resolve_device("TEST-PHONE") is not None
+    assert store.resolve_device(rec.device_id) is not None
 
     rec2 = store.register_device(pubkey_wire=wire, label="test-phone-renamed")
     assert rec2.device_id == rec.device_id
@@ -82,6 +91,7 @@ def test_state_store_device_registration_and_revocation(tmp_path: Path):
 
     assert store2.revoke_device(rec.device_id) is not None
     assert store2.get_by_pubkey(wire) is None
+    assert store2.resolve_device("test-phone-renamed") is None
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")

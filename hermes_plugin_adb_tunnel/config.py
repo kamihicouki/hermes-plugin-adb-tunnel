@@ -207,6 +207,19 @@ class TunnelStateStore:
     def get_by_id(self, device_id: str) -> DeviceRecord | None:
         return self._devices.get(device_id)
 
+    def resolve_device(self, identifier: str) -> DeviceRecord | None:
+        """Resolve a device by exact device_id or case-insensitive label."""
+        key = identifier.strip()
+        if not key:
+            return None
+        if key in self._devices:
+            return self._devices[key]
+        lowered = key.lower()
+        for rec in self.list_devices():
+            if rec.label.strip().lower() == lowered:
+                return rec
+        return None
+
     def _allocate_port(self) -> int:
         used = {rec.assigned_port for rec in self._devices.values()}
         for port in range(self.port_start, self.port_end + 1):
