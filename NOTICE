@@ -1,0 +1,16 @@
+hermes-plugin-adb-tunnel
+Copyright 2026 Nishikawa Daisaku
+
+This product includes or depends on third-party open-source software under
+permissive licenses:
+
+- pyca/cryptography (https://github.com/pyca/cryptography)
+  Licensed under Apache-2.0 OR BSD-3-Clause
+- heuer/segno (https://github.com/heuer/segno)
+  Licensed under BSD-3-Clause
+- RikkaApps/Shizuku-API (https://github.com/RikkaApps/Shizuku-API)
+  Licensed under MIT / Apache-2.0
+- ZXing Core (https://github.com/zxing/zxing)
+  Licensed under Apache-2.0
+- Go supplementary cryptography libraries (https://github.com/golang/crypto)
+  Licensed under BSD-3-Clause

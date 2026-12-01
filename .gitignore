@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+*.apk
+*.keystore
+*.jks
+.DS_Store
+state/

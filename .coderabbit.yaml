@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: ja-JP
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_instructions:
+    - path: "hermes_plugin_adb_tunnel/**/*.py"
+      instructions: |
+        SSHv2プロトコル処理（鍵交換、AEAD暗号、認証、タイミング攻撃対策、バックプレッシャー、セッションEviction、リソースリーク）とセキュリティ境界を厳格にレビューしてください。
+    - path: "android/**/*"
+      instructions: |
+        非root AndroidのShizuku権限境界、ピン留めホスト鍵検証、LTE省電力（keepalive・バックオフ・WakeLock非乱用）、および機微情報のログ非出力を重点的にレビューしてください。
+chat:
+  auto_reply: true
