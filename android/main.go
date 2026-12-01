@@ -297,16 +297,25 @@ func runRelayOnce(
 	}
 }
 
-func runDirectShizukuADBD(listenAddr, pubkeyPath string) {
+func runDirectShizukuADBD(listenAddr, pubkeyPath string, pubkeyFromStdin bool) {
 	if !strings.HasPrefix(listenAddr, "127.0.0.1:") {
 		log.Fatalf("refusing to bind non-loopback address: %s", listenAddr)
 	}
-	if pubkeyPath == "" {
-		log.Fatal("-adb-pubkey is required for -shizuku-adbd")
-	}
-	pubRaw, err := os.ReadFile(pubkeyPath)
-	if err != nil {
-		log.Fatalf("failed reading adbkey.pub: %v", err)
+	var pubRaw []byte
+	var err error
+	if pubkeyFromStdin {
+		pubRaw, err = io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		if err != nil {
+			log.Fatalf("failed reading adbkey.pub from stdin: %v", err)
+		}
+	} else {
+		if pubkeyPath == "" {
+			log.Fatal("-adb-pubkey or -adb-pubkey-stdin is required for -shizuku-adbd")
+		}
+		pubRaw, err = os.ReadFile(pubkeyPath)
+		if err != nil {
+			log.Fatalf("failed reading adbkey.pub: %v", err)
+		}
 	}
 	allowedKey, err := parseAndroidRSAPublicKey(string(pubRaw))
 	if err != nil {
@@ -331,6 +340,7 @@ func main() {
 	shizukuADBD := flag.Bool("shizuku-adbd", false, "run local ADB daemon under Shizuku UID 2000")
 	adbListen := flag.String("adb-listen", "127.0.0.1:15555", "loopback listen address for -shizuku-adbd")
 	adbPubkey := flag.String("adb-pubkey", "", "path to host adbkey.pub (written by -pair, read by -shizuku-adbd)")
+	adbPubkeyStdin := flag.Bool("adb-pubkey-stdin", false, "read host adbkey.pub from stdin (for Shizuku UID 2000)")
 
 	pairURI := flag.String("pair", "", "one-time QR pairing URI (hermes-adb://pair?...)")
 	keyFile := flag.String("key", "", "device Ed25519 private key path")
@@ -341,7 +351,7 @@ func main() {
 	flag.Parse()
 
 	if *shizukuADBD {
-		runDirectShizukuADBD(*adbListen, *adbPubkey)
+		runDirectShizukuADBD(*adbListen, *adbPubkey, *adbPubkeyStdin)
 		return
 	}
 

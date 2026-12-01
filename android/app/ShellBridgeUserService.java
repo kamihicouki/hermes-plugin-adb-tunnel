@@ -6,13 +6,16 @@ package dev.hermes.adbtunnel;
 import android.os.Process;
 import android.util.Log;
 
-import java.io.File;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Shizuku UserService running under UID 2000 (shell).
  * Spawns the in-process ADB daemon listening strictly on 127.0.0.1.
+ * Receives adbkey.pub content over Binder and passes it via stdin so UID 2000
+ * never needs filesystem access to app-private 0600 files.
  */
 public class ShellBridgeUserService extends IShellBridge.Stub {
     private static final String TAG = "HermesAdbShellBridge";
@@ -25,9 +28,13 @@ public class ShellBridgeUserService extends IShellBridge.Stub {
     }
 
     @Override
-    public synchronized boolean startAdbd(String binPath, String listenAddr, String pubkeyPath) {
+    public synchronized boolean startAdbd(String binPath, String listenAddr, String pubkeyContent) {
         if (adbdProc != null && adbdProc.isAlive()) {
             return true;
+        }
+        if (pubkeyContent == null || pubkeyContent.trim().isEmpty()) {
+            Log.e(TAG, "Cannot start Shizuku ADBD: empty adbkey.pub content");
+            return false;
         }
         try {
             List<String> cmd = new ArrayList<>();
@@ -35,13 +42,14 @@ public class ShellBridgeUserService extends IShellBridge.Stub {
             cmd.add("-shizuku-adbd");
             cmd.add("-adb-listen");
             cmd.add(listenAddr);
-            if (pubkeyPath != null && !pubkeyPath.isEmpty() && new File(pubkeyPath).isFile()) {
-                cmd.add("-adb-pubkey");
-                cmd.add(pubkeyPath);
-            }
+            cmd.add("-adb-pubkey-stdin");
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             adbdProc = pb.start();
+            try (OutputStream stdin = adbdProc.getOutputStream()) {
+                stdin.write((pubkeyContent.trim() + "\n").getBytes(StandardCharsets.UTF_8));
+                stdin.flush();
+            }
             Log.i(TAG, "Started Shizuku ADBD on " + listenAddr + " uid=" + Process.myUid());
             return true;
         } catch (Throwable t) {

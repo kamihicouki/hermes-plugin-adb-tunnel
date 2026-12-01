@@ -208,7 +208,18 @@ public class RelayService extends Service {
             if (!bridge.isAdbdRunning()) {
                 Provision.Config cfg = Provision.loadConfig(this);
                 String pubkeyPath = cfg != null ? cfg.adbPubkeyPath : Provision.adbPubkeyFile(this).getAbsolutePath();
-                bridge.startAdbd(Provision.nativeBinaryPath(this), LOCAL_ADBD_ADDR, pubkeyPath);
+                String pubkeyContent = "";
+                java.io.File pubFile = new java.io.File(pubkeyPath);
+                if (pubFile.isFile()) {
+                    try (java.io.FileInputStream fis = new java.io.FileInputStream(pubFile)) {
+                        byte[] buf = new byte[(int) Math.min(pubFile.length(), 4096)];
+                        int n = fis.read(buf);
+                        if (n > 0) {
+                            pubkeyContent = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+                        }
+                    }
+                }
+                bridge.startAdbd(Provision.nativeBinaryPath(this), LOCAL_ADBD_ADDR, pubkeyContent);
             }
         } catch (Throwable t) {
             Log.w(TAG, "Failed to ensure Shizuku ADBD", t);
