@@ -40,7 +40,7 @@ public class RelayService extends Service {
     private static final String TAG = "HermesAdbRelay";
     private static final String CHANNEL_ID = "hermes_adb_tunnel";
     private static final int NOTIFICATION_ID = 15401;
-    private static final String LOCAL_ADBD_ADDR = "127.0.0.1:15555";
+    private static final String DEFAULT_LOCAL_ADBD_ADDR = "127.0.0.1:15555";
 
     public static final String ACTION_START = "dev.hermes.adbtunnel.ACTION_START";
     public static final String ACTION_STOP = "dev.hermes.adbtunnel.ACTION_STOP";
@@ -59,12 +59,8 @@ public class RelayService extends Service {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
 
-    private final Shizuku.UserServiceArgs shizukuArgs = new Shizuku.UserServiceArgs(
-            new ComponentName("dev.hermes.adbtunnel", ShellBridgeUserService.class.getName()))
-            .daemon(false)
-            .processNameSuffix("adbd")
-            .debuggable(false)
-            .version(1);
+    private Shizuku.UserServiceArgs shizukuArgs;
+    private String localAdbdAddr = DEFAULT_LOCAL_ADBD_ADDR;
 
     private final ServiceConnection shizukuConn = new ServiceConnection() {
         @Override
@@ -92,6 +88,17 @@ public class RelayService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        String pkg = getPackageName();
+        if (!"dev.hermes.adbtunnel".equals(pkg)) {
+            int port = 15556 + (Math.abs(pkg.hashCode()) % 40);
+            localAdbdAddr = "127.0.0.1:" + port;
+        }
+        shizukuArgs = new Shizuku.UserServiceArgs(
+                new ComponentName(pkg, ShellBridgeUserService.class.getName()))
+                .daemon(false)
+                .processNameSuffix("adbd")
+                .debuggable(false)
+                .version(1);
         createNotificationChannel();
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         registerNetworkCallback();
@@ -228,7 +235,7 @@ public class RelayService extends Service {
                 bridge.stopAdbd();
             }
             if (!bridge.isAdbdRunning() && !pubkeyContent.isEmpty()) {
-                if (bridge.startAdbd(Provision.nativeBinaryPath(this), LOCAL_ADBD_ADDR, pubkeyContent)) {
+                if (bridge.startAdbd(Provision.nativeBinaryPath(this), localAdbdAddr, pubkeyContent)) {
                     activeAdbPubkey = pubkeyContent;
                 }
             }
@@ -274,7 +281,7 @@ public class RelayService extends Service {
             cmd.add("-config");
             cmd.add(Provision.configFile(this).getAbsolutePath());
             cmd.add("-target");
-            cmd.add(LOCAL_ADBD_ADDR);
+            cmd.add(localAdbdAddr);
             cmd.add("-keepalive-interval");
             cmd.add("55s");
             cmd.add("-keepalive-timeout");
@@ -380,8 +387,9 @@ public class RelayService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
+        CharSequence appTitle = getApplicationInfo().loadLabel(getPackageManager());
         return builder
-                .setContentTitle("Hermes ADB Tunnel")
+                .setContentTitle(appTitle != null ? appTitle : "Hermes ADB Tunnel")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setContentIntent(pi)

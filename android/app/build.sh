@@ -5,8 +5,31 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANDROID_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_DIR="$(cd "${ANDROID_DIR}/.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
-OUT_APK="${1:-${BUILD_DIR}/hermes-adb-tunnel.apk}"
+
+RAW_BRANCH="${APP_BRANCH:-$(git -C "${REPO_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)}"
+if [[ -z "${RAW_BRANCH}" || "${RAW_BRANCH}" == "HEAD" ]]; then
+  RAW_BRANCH="main"
+fi
+FILE_PREFIX="$(printf '%s' "${RAW_BRANCH}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+[[ -z "${FILE_PREFIX}" ]] && FILE_PREFIX="main"
+
+PKG_PREFIX="$(printf '%s' "${RAW_BRANCH}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/_/g; s/^_+//; s/_+$//')"
+if [[ -z "${PKG_PREFIX}" ]]; then
+  PKG_PREFIX="main"
+elif [[ ! "${PKG_PREFIX}" =~ ^[a-z] ]]; then
+  PKG_PREFIX="b_${PKG_PREFIX}"
+fi
+case "${PKG_PREFIX}" in
+  abstract|assert|boolean|break|byte|case|catch|char|class|const|continue|default|do|double|else|enum|extends|final|finally|float|for|goto|if|implements|import|instanceof|int|interface|long|native|new|package|private|protected|public|return|short|static|strictfp|super|switch|synchronized|this|throw|throws|transient|try|void|volatile|while)
+    PKG_PREFIX="b_${PKG_PREFIX}"
+    ;;
+esac
+
+APP_ID="${APP_ID:-${PKG_PREFIX}.hermes.adbtunnel}"
+APP_LABEL="${APP_LABEL:-Hermes ADB Tunnel (${RAW_BRANCH})}"
+OUT_APK="${1:-${BUILD_DIR}/${FILE_PREFIX}-hermes-adb-tunnel.apk}"
 
 ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
 BUILD_TOOLS="${BUILD_TOOLS:-$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)}"
@@ -15,6 +38,8 @@ PLATFORM_JAR="${PLATFORM_JAR:-$(ls -d "${ANDROID_HOME}/platforms/android-"*/andr
 if [[ -n "${JAVA_HOME:-}" ]]; then
   export PATH="${JAVA_HOME}/bin:${PATH}"
 fi
+
+echo "Building ${APP_ID} (${APP_LABEL}) -> ${OUT_APK}"
 
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}/gen" "${BUILD_DIR}/classes" "${BUILD_DIR}/dex" \
@@ -75,9 +100,16 @@ echo "[4/6] Running d8..."
   "${BUILD_DIR}/libs/zxing-core.jar"
 
 echo "[5/6] Packaging APK with aapt2..."
+MANIFEST_GEN="${BUILD_DIR}/AndroidManifest.xml"
+sed \
+  -e "s|package=\"dev.hermes.adbtunnel\"|package=\"${APP_ID}\"|g" \
+  -e "s|android:authorities=\"dev.hermes.adbtunnel.shizuku\"|android:authorities=\"${APP_ID}.shizuku\"|g" \
+  -e "s|android:label=\"Hermes ADB Tunnel\"|android:label=\"${APP_LABEL}\"|g" \
+  "${SCRIPT_DIR}/AndroidManifest.xml" > "${MANIFEST_GEN}"
+
 "${BUILD_TOOLS}/aapt2" link \
   -I "${PLATFORM_JAR}" \
-  --manifest "${SCRIPT_DIR}/AndroidManifest.xml" \
+  --manifest "${MANIFEST_GEN}" \
   -o "${BUILD_DIR}/unsigned.apk"
 
 cp "${BUILD_DIR}/dex/classes.dex" "${BUILD_DIR}/apk/classes.dex"
