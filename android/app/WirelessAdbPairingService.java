@@ -37,13 +37,10 @@ public class WirelessAdbPairingService extends Service {
     public static final String ACTION_STOP = "dev.hermes.adbtunnel.ACTION_WIRELESS_STOP";
 
     private static final String MDNS_PAIRING_TYPE = "_adb-tls-pairing._tcp.";
-    private static final String MDNS_CONNECT_TYPE = "_adb-tls-connect._tcp.";
 
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener pairingDiscovery;
-    private NsdManager.DiscoveryListener connectDiscovery;
     private volatile int discoveredPairPort = -1;
-    private volatile int discoveredConnectPort = -1;
 
     @Override
     public void onCreate() {
@@ -141,50 +138,8 @@ public class WirelessAdbPairingService extends Service {
             }
         };
 
-        connectDiscovery = new NsdManager.DiscoveryListener() {
-            @Override
-            public void onDiscoveryStarted(String regType) {
-            }
-
-            @Override
-            public void onServiceFound(NsdServiceInfo serviceInfo) {
-                if (nsdManager == null) return;
-                nsdManager.resolveService(serviceInfo, new NsdManager.ResolveListener() {
-                    @Override
-                    public void onResolveFailed(NsdServiceInfo info, int errorCode) {
-                    }
-
-                    @Override
-                    public void onServiceResolved(NsdServiceInfo info) {
-                        int port = info.getPort();
-                        if (port > 0) {
-                            discoveredConnectPort = port;
-                            Log.i(TAG, "Found connect service on port " + port);
-                        }
-                    }
-                });
-            }
-
-            @Override
-            public void onServiceLost(NsdServiceInfo serviceInfo) {
-            }
-
-            @Override
-            public void onDiscoveryStopped(String serviceType) {
-            }
-
-            @Override
-            public void onStartDiscoveryFailed(String serviceType, int errorCode) {
-            }
-
-            @Override
-            public void onStopDiscoveryFailed(String serviceType, int errorCode) {
-            }
-        };
-
         try {
             nsdManager.discoverServices(MDNS_PAIRING_TYPE, NsdManager.PROTOCOL_DNS_SD, pairingDiscovery);
-            nsdManager.discoverServices(MDNS_CONNECT_TYPE, NsdManager.PROTOCOL_DNS_SD, connectDiscovery);
         } catch (Throwable t) {
             Log.e(TAG, "mDNS discovery error", t);
         }
@@ -198,13 +153,6 @@ public class WirelessAdbPairingService extends Service {
                 } catch (Throwable ignored) {
                 }
                 pairingDiscovery = null;
-            }
-            if (connectDiscovery != null) {
-                try {
-                    nsdManager.stopServiceDiscovery(connectDiscovery);
-                } catch (Throwable ignored) {
-                }
-                connectDiscovery = null;
             }
         }
     }
@@ -230,9 +178,8 @@ public class WirelessAdbPairingService extends Service {
                 return;
             }
             Log.i(TAG, "Wireless pairing succeeded! Bootstrapping UID 2000 local ADBD...");
-            String connectAddr = discoveredConnectPort > 0 ? ("127.0.0.1:" + discoveredConnectPort) : "auto";
             String localAddr = Provision.localAdbdAddrForPackage(this);
-            Provision.ExecResult bootRes = Provision.wirelessBootstrap(this, connectAddr, localAddr);
+            Provision.ExecResult bootRes = Provision.wirelessBootstrap(this, 0, localAddr);
             if (bootRes.ok) {
                 notifyUpdate(buildSearchNotification(
                         "Wireless Debugging paired & Local ADBD running!",

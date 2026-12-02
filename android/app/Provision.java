@@ -39,6 +39,8 @@ public final class Provision {
     public static final String WIRELESS_KEY_FILE = "wireless_identity.pem";
     public static final String BINARY_NAME = "libhermesadbtunnel.so";
     private static final String MDNS_CONNECT_TYPE = "_adb-tls-connect._tcp.";
+    private static final String WIRELESS_PREFS = "wireless_debugging";
+    private static final String CONNECT_PORT = "connect_port";
 
     public static final class Config {
         public final String endpoint;
@@ -224,7 +226,6 @@ public final class Provision {
         Set<String> myIps = localInterfaceAddresses();
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<String> matchedLocal = new AtomicReference<>(null);
-        AtomicReference<String> fallbackAny = new AtomicReference<>(null);
 
         NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
             @Override
@@ -254,7 +255,6 @@ public final class Provision {
                                 }
                             }
                             Log.i(TAG, "Resolved _adb-tls-connect: " + hostIp + ":" + port);
-                            fallbackAny.compareAndSet(null, "127.0.0.1:" + port);
                             if (hostIp != null && myIps.contains(hostIp)) {
                                 if (matchedLocal.compareAndSet(null, "127.0.0.1:" + port)) {
                                     latch.countDown();
@@ -296,8 +296,7 @@ public final class Provision {
             } catch (Throwable ignored) {
             }
         }
-        String local = matchedLocal.get();
-        return local != null ? local : fallbackAny.get();
+        return matchedLocal.get();
     }
 
     private static ExecResult runNative(Context ctx, List<String> args) {
@@ -382,12 +381,18 @@ public final class Provision {
         return runNative(ctx, args);
     }
 
-    public static ExecResult wirelessBootstrap(Context ctx, String connectAddr, String listenAddr) {
-        String target = (connectAddr != null && !connectAddr.isEmpty()) ? connectAddr : "auto";
-        if ("auto".equals(target)) {
+    public static synchronized ExecResult wirelessBootstrap(Context ctx, int connectPort, String listenAddr) {
+        String target = "auto";
+        if (connectPort > 0) {
+            target = "127.0.0.1:" + connectPort;
+        } else {
             String discovered = discoverWirelessConnectAddr(ctx, 3500);
-            if (discovered != null && !discovered.isEmpty()) {
+            int savedPort = ctx.getSharedPreferences(WIRELESS_PREFS, Context.MODE_PRIVATE)
+                    .getInt(CONNECT_PORT, 0);
+            if (discovered != null) {
                 target = discovered;
+            } else if (savedPort > 0) {
+                target = "127.0.0.1:" + savedPort;
             }
         }
         List<String> args = new ArrayList<>();
@@ -401,6 +406,11 @@ public final class Provision {
         args.add(adbPubkeyFile(ctx).getAbsolutePath());
         args.add("-app-pkg");
         args.add(ctx.getPackageName());
-        return runNative(ctx, args);
+        ExecResult result = runNative(ctx, args);
+        if (result.ok && connectPort > 0) {
+            ctx.getSharedPreferences(WIRELESS_PREFS, Context.MODE_PRIVATE)
+                    .edit().putInt(CONNECT_PORT, connectPort).apply();
+        }
+        return result;
     }
 }

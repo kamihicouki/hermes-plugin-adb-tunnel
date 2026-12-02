@@ -203,7 +203,7 @@ public class RelayService extends Service {
             Log.w(TAG, "adb_wifi_enabled auto-enable skipped", t);
         }
 
-        Provision.ExecResult res = Provision.wirelessBootstrap(this, "auto", localAdbdAddr);
+        Provision.ExecResult res = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
         if (res.ok) {
             Log.i(TAG, "Local UID 2000 ADBD bootstrapped at " + localAdbdAddr);
         } else {

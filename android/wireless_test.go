@@ -6,6 +6,10 @@ package main
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"errors"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +17,78 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAdbShellPresentsPairedCertificateWithFingerprintCAHint(t *testing.T) {
+	dir := t.TempDir()
+	clientIdentity, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "client.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverIdentity, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "server.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	caName, err := asn1.Marshal(pkix.Name{CommonName: "ADB key fingerprint"}.ToRDNSequence())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hints := x509.NewCertPool()
+	hints.AddCert(&x509.Certificate{RawSubject: caName})
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	serve := func() error {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := readADBPacket(conn, true); err != nil {
+			return err
+		}
+		if err := writeADBPacket(conn, adbPacket{cmd: cmdSTLS, arg0: adbStlsVersion}); err != nil {
+			return err
+		}
+		if _, err := readADBPacket(conn, true); err != nil {
+			return err
+		}
+		server := tls.Server(conn, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{serverIdentity.tlsCert},
+			ClientAuth:   tls.RequireAnyClientCert,
+			ClientCAs:    hints,
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) != 1 || !bytes.Equal(rawCerts[0], clientIdentity.tlsCert.Certificate[0]) {
+					return errors.New("unexpected ADB client certificate")
+				}
+				return nil
+			},
+		})
+		if err := writeADBPacket(server, adbPacket{cmd: cmdCNXN, arg0: adbVersion}); err != nil {
+			return err
+		}
+		open, err := readADBPacket(server, true)
+		if err != nil {
+			return err
+		}
+		if open.cmd != cmdOPEN || string(open.data) != "shell:id\x00" {
+			return errors.New("unexpected ADB shell request")
+		}
+		return writeADBPacket(server, adbPacket{cmd: cmdCLSE, arg1: open.arg0})
+	}
+	serverResult := make(chan error, 1)
+	go func() { serverResult <- serve() }()
+	if _, err := runAdbShellCommandOverTLS(listener.Addr().String(), clientIdentity, "id"); err != nil {
+		t.Fatalf("ADB shell over TLS: %v", err)
+	}
+	if err := <-serverResult; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestEncodeAndParseAndroidRSAPublicKey(t *testing.T) {
 	dir := t.TempDir()

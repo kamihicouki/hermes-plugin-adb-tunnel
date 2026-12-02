@@ -350,7 +350,10 @@ func runAdbShellCommandOverTLS(connectAddr string, ident *wirelessIdentity, shel
 			MinVersion:         tls.VersionTLS13,
 			MaxVersion:         tls.VersionTLS13,
 			InsecureSkipVerify: true,
-			Certificates:       []tls.Certificate{ident.tlsCert},
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				// adbd は CA 名欄でペア設定済みの鍵の指紋を通知するため、単一の登録済み証明書を明示的に提示する。
+				return &ident.tlsCert, nil
+			},
 		})
 		if err := tlsConn.Handshake(); err != nil {
 			return "", fmt.Errorf("adb A_STLS tls handshake failed: %w", err)

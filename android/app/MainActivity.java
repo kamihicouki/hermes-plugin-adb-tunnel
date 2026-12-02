@@ -5,6 +5,7 @@ package dev.hermes.adbtunnel;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -17,6 +18,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.InputType;
+import android.util.Log;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
@@ -30,9 +33,11 @@ public class MainActivity extends Activity {
     private static final int REQ_QR_SCAN = 1002;
     private static final int REQ_NOTIF = 1004;
 
+    private TextView readinessView;
     private TextView statusView;
     private TextView configView;
     private EditText uriInput;
+    private Button bootstrapBtn;
     private String lastHandledDeepLink = "";
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
@@ -64,15 +69,26 @@ public class MainActivity extends Activity {
         subtitle.setText("Shizuku-Free Reverse SSH (WS/TCP) ADB Companion");
         subtitle.setTextSize(13f);
         subtitle.setTextColor(0xFFAAAAAA);
-        subtitle.setPadding(0, 8, 0, 32);
+        subtitle.setPadding(0, 8, 0, 24);
         root.addView(subtitle);
+
+        readinessView = new TextView(this);
+        readinessView.setTextColor(Color.WHITE);
+        readinessView.setTextSize(14f);
+        readinessView.setTypeface(Typeface.DEFAULT_BOLD);
+        readinessView.setBackgroundColor(0xFF263238);
+        readinessView.setPadding(28, 22, 28, 22);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rLp.bottomMargin = 16;
+        root.addView(readinessView, rLp);
 
         statusView = new TextView(this);
         statusView.setTextColor(0xFF80CBC4);
         statusView.setTextSize(13f);
         statusView.setTypeface(Typeface.MONOSPACE);
         statusView.setBackgroundColor(0xFF1E1E1E);
-        statusView.setPadding(28, 24, 28, 24);
+        statusView.setPadding(28, 22, 28, 22);
         root.addView(statusView);
 
         configView = new TextView(this);
@@ -107,7 +123,7 @@ public class MainActivity extends Activity {
         Button wirelessPairBtn = makeButton("2. Pair Wireless Debugging (Notification)", v -> startWirelessPairing());
         root.addView(wirelessPairBtn);
 
-        Button bootstrapBtn = makeButton("3. Bootstrap Local ADBD Now", v -> runBootstrapNow());
+        bootstrapBtn = makeButton("3. Bootstrap Local ADBD Now", v -> runBootstrapNow(0));
         root.addView(bootstrapBtn);
 
         Button dozeBtn = makeButton("Allow Unrestricted Battery (Doze)", v -> requestIgnoreBatteryOptimizations());
@@ -297,23 +313,56 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void runBootstrapNow() {
+    private void runBootstrapNow(int connectPort) {
         if (!Provision.isPaired(this)) {
             Toast.makeText(this, "Pair with Hermes server first", Toast.LENGTH_SHORT).show();
             return;
         }
+        bootstrapBtn.setEnabled(false);
         statusView.setText("Bootstrapping local UID 2000 ADBD...");
         new Thread(() -> {
             String localAddr = Provision.localAdbdAddrForPackage(this);
-            Provision.ExecResult res = Provision.wirelessBootstrap(this, "auto", localAddr);
+            Provision.ExecResult res = Provision.wirelessBootstrap(this, connectPort, localAddr);
             runOnUiThread(() -> {
-                Toast.makeText(this, res.ok ? "Local ADBD running on " + localAddr : res.output, Toast.LENGTH_LONG).show();
+                if (isFinishing() || isDestroyed()) return;
+                bootstrapBtn.setEnabled(true);
                 refreshUi();
                 if (res.ok) {
+                    Toast.makeText(this, "Local ADBD running on " + localAddr, Toast.LENGTH_LONG).show();
                     startRelayService();
+                } else {
+                    Log.w("HermesAdbBootstrap", res.output);
+                    showWirelessPortDialog(res.output);
                 }
             });
         }).start();
+    }
+
+    private void showWirelessPortDialog(String error) {
+        EditText portInput = new EditText(this);
+        portInput.setSingleLine(true);
+        portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portInput.setHint("Connection port");
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Wireless Debugging connection port")
+                .setMessage("Enter the port shown under IP address & Port on the Wireless debugging settings screen.\n\n" + error)
+                .setView(portInput)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("Bootstrap", null)
+                .create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                int port = Integer.parseInt(portInput.getText().toString().trim());
+                if (port >= 1 && port <= 65535) {
+                    dialog.dismiss();
+                    runBootstrapNow(port);
+                    return;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+            portInput.setError("Enter a port from 1 to 65535");
+        });
     }
 
     private void requestIgnoreBatteryOptimizations() {
@@ -353,6 +402,27 @@ public class MainActivity extends Activity {
         refreshUi();
     }
 
+    private void updateReadinessBanner(Provision.Config cfg, boolean tunnelConnected, boolean adbdAlive, boolean hasWireless) {
+        if (cfg == null) {
+            readinessView.setBackgroundColor(0xFF4E342E);
+            readinessView.setText("Hermes Control: NOT READY\nNext: Tap '1. Scan 1-QR / Pairing QR' or open the 1-QR link");
+            return;
+        }
+        if (tunnelConnected && adbdAlive) {
+            readinessView.setBackgroundColor(0xFF1B5E20);
+            readinessView.setText("Hermes Control: READY (127.0.0.1:" + cfg.assignedPort + ")\nTunnel connected and LocalADB running");
+            return;
+        }
+        readinessView.setBackgroundColor(0xFF5D4037);
+        if (!adbdAlive && !hasWireless) {
+            readinessView.setText("Hermes Control: NOT READY (LocalADB stopped)\nNext: Tap '2. Pair Wireless Debugging (Notification)'");
+        } else if (!adbdAlive) {
+            readinessView.setText("Hermes Control: NOT READY (LocalADB stopped)\nNext: Tap '3. Bootstrap Local ADBD Now'");
+        } else {
+            readinessView.setText("Hermes Control: NOT READY (Tunnel offline)\nNext: Tap 'Start / Restart Tunnel'");
+        }
+    }
+
     private void refreshUi() {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         boolean dozeExempt = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
@@ -360,9 +430,12 @@ public class MainActivity extends Activity {
         boolean hasSecureSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
                 == PackageManager.PERMISSION_GRANTED;
         String localAddr = Provision.localAdbdAddrForPackage(this);
+        String tunnelStatus = RelayService.getCurrentStatus();
+        boolean tunnelConnected = tunnelStatus != null && tunnelStatus.startsWith("Connected:");
+        Provision.Config cfg = Provision.loadConfig(this);
 
         statusView.setText(
-                "Tunnel:    " + RelayService.getCurrentStatus() + "\n"
+                "Tunnel:    " + tunnelStatus + "\n"
                         + "LocalADB:  checking " + localAddr + "...\n"
                         + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
                         + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
@@ -371,16 +444,19 @@ public class MainActivity extends Activity {
 
         new Thread(() -> {
             boolean adbdAlive = Provision.pingLocalAdbd(this, localAddr);
-            runOnUiThread(() -> statusView.setText(
-                    "Tunnel:    " + RelayService.getCurrentStatus() + "\n"
-                            + "LocalADB:  " + (adbdAlive ? ("RUNNING (" + localAddr + ")") : "STOPPED (pair/bootstrap below)") + "\n"
-                            + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
-                            + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
-                            + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
-            ));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                updateReadinessBanner(cfg, tunnelConnected, adbdAlive, hasWireless);
+                statusView.setText(
+                        "Tunnel:    " + tunnelStatus + "\n"
+                                + "LocalADB:  " + (adbdAlive ? ("RUNNING (" + localAddr + ")") : "STOPPED (tap Step 2/3 below)") + "\n"
+                                + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
+                                + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
+                                + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
+                );
+            });
         }).start();
 
-        Provision.Config cfg = Provision.loadConfig(this);
         if (cfg == null) {
             configView.setText("Pairing: NOT PAIRED\nScan the 1-QR code from Hermes Dashboard / Telegram / CLI.");
         } else {
