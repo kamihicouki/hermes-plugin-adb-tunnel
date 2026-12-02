@@ -449,6 +449,7 @@ func serveADBConn(conn net.Conn, allowedKey *rsa.PublicKey, runner commandRunner
 
 			if !enqueue(adbPacket{cmd: cmdOKAY, arg0: localID, arg1: remoteID}) {
 				proc.Kill()
+				_, _ = proc.Wait()
 				removeStream(s)
 				continue
 			}

@@ -137,18 +137,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        handleIncomingIntent(intent);
+        setIntent(intent);
     }
 
     private void handleIncomingIntent(Intent intent) {
-        if (intent == null) {
-            return;
-        }
-        String uri = intent.getStringExtra("pair_uri");
-        if (uri != null && !uri.trim().isEmpty()) {
-            uriInput.setText(uri.trim());
-            startPairing(uri.trim());
-        }
+        // Security: never auto-pair from external Intents without explicit user confirmation.
     }
 
     @Override
@@ -219,13 +212,34 @@ public class MainActivity extends Activity {
     }
 
     private void startPairing(String uri) {
-        if (uri == null || uri.trim().isEmpty()) {
-            Toast.makeText(this, "Enter or scan a pairing URI first", Toast.LENGTH_SHORT).show();
+        if (uri == null || !uri.trim().startsWith("hermes-adb://pair?")) {
+            Toast.makeText(this, "Enter or scan a valid hermes-adb://pair?... URI", Toast.LENGTH_SHORT).show();
             return;
         }
+        String trimmed = uri.trim();
+        Uri parsed = Uri.parse(trimmed);
+        String ep = parsed.getQueryParameter("ep");
+        String hk = parsed.getQueryParameter("hk");
+        if (hk == null || hk.isEmpty()) {
+            hk = parsed.getQueryParameter("fp");
+        }
+        if (ep == null || ep.isEmpty() || hk == null || hk.isEmpty()) {
+            Toast.makeText(this, "Pairing URI missing endpoint or host fingerprint", Toast.LENGTH_LONG).show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Confirm Hermes Server Pairing")
+                .setMessage("Endpoint:\n" + ep + "\n\nHost Key Pin (SHA-256):\n" + hk
+                        + "\n\nApprove pairing and grant ADB access to this server?")
+                .setPositiveButton("Approve & Pair", (d, w) -> executePairing(trimmed))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void executePairing(String trimmedUri) {
         statusView.setText("Pairing with Hermes server...");
         new Thread(() -> {
-            Provision.PairResult res = Provision.pairWithUri(this, uri);
+            Provision.PairResult res = Provision.pairWithUri(this, trimmedUri);
             runOnUiThread(() -> {
                 Toast.makeText(this, res.message, Toast.LENGTH_LONG).show();
                 refreshUi();

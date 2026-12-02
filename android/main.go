@@ -112,7 +112,8 @@ func deviceModel() string {
 func parsePairingURI(rawURI string) (endpoint, hostFP, token string, err error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
-		return "", "", "", fmt.Errorf("invalid pairing URI: %w", err)
+		// Never include the raw URI (which contains the pairing token) in error messages.
+		return "", "", "", errors.New("invalid pairing URI syntax")
 	}
 	if u.Scheme != "hermes-adb" || u.Host != "pair" {
 		return "", "", "", fmt.Errorf("unsupported URI scheme/host: %s://%s", u.Scheme, u.Host)
@@ -149,14 +150,22 @@ func runPair(pairURI, keyPath, configPath, adbPubkeyPath string) error {
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 		Timeout:           12 * time.Second,
 	}
-	client, err := ssh.Dial("tcp", endpoint, cfg)
+	tcpConn, err := net.DialTimeout("tcp", endpoint, 12*time.Second)
 	if err != nil {
-		return fmt.Errorf("pairing ssh dial failed: %w", err)
+		return fmt.Errorf("pairing tcp dial failed: %w", err)
 	}
+	defer tcpConn.Close()
+	_ = tcpConn.SetDeadline(time.Now().Add(15 * time.Second))
+	sshConn, chans, reqs, err := ssh.NewClientConn(tcpConn, endpoint, cfg)
+	if err != nil {
+		return fmt.Errorf("pairing ssh handshake failed: %w", err)
+	}
+	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
 
 	reqBody, _ := json.Marshal(map[string]string{"model": deviceModel()})
 	ok, respPayload, err := client.SendRequest("adb-pair-info@hermes", true, reqBody)
+	_ = tcpConn.SetDeadline(time.Time{})
 	if err != nil || !ok {
 		return fmt.Errorf("adb-pair-info@hermes failed (ok=%v err=%v)", ok, err)
 	}
@@ -168,8 +177,11 @@ func runPair(pairURI, keyPath, configPath, adbPubkeyPath string) error {
 	if info.DeviceID == "" || info.AssignedPort <= 0 {
 		return errors.New("incomplete pair-info response from server")
 	}
+	if adbPubkeyPath != "" && strings.TrimSpace(info.AdbPubkey) == "" {
+		return errors.New("server returned empty adb_pubkey; refusing to save incomplete pairing")
+	}
 
-	if adbPubkeyPath != "" && strings.TrimSpace(info.AdbPubkey) != "" {
+	if adbPubkeyPath != "" {
 		if err := writeFileAtomic0600(adbPubkeyPath, []byte(strings.TrimSpace(info.AdbPubkey)+"\n")); err != nil {
 			return fmt.Errorf("failed saving adbkey.pub: %w", err)
 		}

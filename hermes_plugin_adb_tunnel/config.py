@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -31,11 +37,30 @@ def _atomic_write_private(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def ssh_ed25519_wire_pubkey(raw_32: bytes) -> bytes:
@@ -110,31 +135,34 @@ class TunnelStateStore:
         self.port_end = port_end
         self.host_key_path = state_dir / "host_ed25519.pem"
         self.devices_path = state_dir / "devices.json"
+        self._lock_path = state_dir / ".state.lock"
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._host_key: Ed25519PrivateKey | None = None
         self._devices: dict[str, DeviceRecord] = {}
         self._by_pubkey: dict[bytes, DeviceRecord] = {}
+        self._devices_mtime_ns: int = -1
         self._load_devices()
 
     def load_or_create_host_key(self) -> Ed25519PrivateKey:
         if self._host_key is not None:
             return self._host_key
-        if self.host_key_path.is_file():
-            raw = self.host_key_path.read_bytes()
-            key = serialization.load_pem_private_key(raw, password=None)
-            if not isinstance(key, Ed25519PrivateKey):
-                raise ValueError("Host key is not Ed25519")
+        with _file_lock(self._lock_path):
+            if self.host_key_path.is_file():
+                raw = self.host_key_path.read_bytes()
+                key = serialization.load_pem_private_key(raw, password=None)
+                if not isinstance(key, Ed25519PrivateKey):
+                    raise ValueError("Host key is not Ed25519")
+                self._host_key = key
+                return key
+            key = Ed25519PrivateKey.generate()
+            pem = key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+            _atomic_write_private(self.host_key_path, pem)
             self._host_key = key
             return key
-        key = Ed25519PrivateKey.generate()
-        pem = key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-        _atomic_write_private(self.host_key_path, pem)
-        self._host_key = key
-        return key
 
     def host_pubkey_wire(self) -> bytes:
         key = self.load_or_create_host_key()
@@ -158,13 +186,25 @@ class TunnelStateStore:
     def host_fingerprint_openssh(self) -> str:
         return ssh_pubkey_openssh_fingerprint(self.host_pubkey_wire())
 
+    def _refresh_if_changed(self) -> None:
+        try:
+            st = self.devices_path.stat()
+            mtime_ns = st.st_mtime_ns
+        except FileNotFoundError:
+            mtime_ns = -1
+        if mtime_ns != self._devices_mtime_ns:
+            self._load_devices()
+
     def _load_devices(self) -> None:
         self._devices.clear()
         self._by_pubkey.clear()
         if not self.devices_path.is_file():
+            self._devices_mtime_ns = -1
             return
         try:
+            st = self.devices_path.stat()
             raw = json.loads(self.devices_path.read_text(encoding="utf-8"))
+            self._devices_mtime_ns = st.st_mtime_ns
         except Exception:
             return
         items = raw.get("devices", []) if isinstance(raw, dict) else []
@@ -188,27 +228,35 @@ class TunnelStateStore:
             self._devices[rec.device_id] = rec
             self._by_pubkey[wire] = rec
 
-    def _save_devices(self) -> None:
+    def _write_devices_dict(self, devices: dict[str, DeviceRecord]) -> None:
         payload = {
             "version": 1,
-            "devices": [asdict(rec) for rec in sorted(self._devices.values(), key=lambda r: r.assigned_port)],
+            "devices": [asdict(rec) for rec in sorted(devices.values(), key=lambda r: r.assigned_port)],
         }
         _atomic_write_private(
             self.devices_path,
             (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         )
+        try:
+            self._devices_mtime_ns = self.devices_path.stat().st_mtime_ns
+        except OSError:
+            pass
 
     def list_devices(self) -> list[DeviceRecord]:
+        self._refresh_if_changed()
         return sorted(self._devices.values(), key=lambda r: r.assigned_port)
 
     def get_by_pubkey(self, wire_blob: bytes) -> DeviceRecord | None:
+        self._refresh_if_changed()
         return self._by_pubkey.get(wire_blob)
 
     def get_by_id(self, device_id: str) -> DeviceRecord | None:
+        self._refresh_if_changed()
         return self._devices.get(device_id)
 
     def resolve_device(self, identifier: str) -> DeviceRecord | None:
         """Resolve a device by exact device_id or case-insensitive label."""
+        self._refresh_if_changed()
         key = identifier.strip()
         if not key:
             return None
@@ -220,8 +268,8 @@ class TunnelStateStore:
                 return rec
         return None
 
-    def _allocate_port(self) -> int:
-        used = {rec.assigned_port for rec in self._devices.values()}
+    def _allocate_port(self, devices: dict[str, DeviceRecord]) -> int:
+        used = {rec.assigned_port for rec in devices.values()}
         for port in range(self.port_start, self.port_end + 1):
             if port not in used:
                 return port
@@ -234,53 +282,89 @@ class TunnelStateStore:
         label: str = "",
         model: str = "",
     ) -> DeviceRecord:
-        existing = self._by_pubkey.get(pubkey_wire)
-        now = time.time()
-        if existing is not None:
-            if label:
-                existing.label = label
-            if model:
-                existing.model = model
-            existing.last_seen_at = now
-            self._save_devices()
-            return existing
+        with _file_lock(self._lock_path):
+            self._load_devices()
+            existing = self._by_pubkey.get(pubkey_wire)
+            now = time.time()
+            if existing is not None:
+                updated = DeviceRecord(
+                    device_id=existing.device_id,
+                    label=label or existing.label,
+                    pubkey_b64=existing.pubkey_b64,
+                    fingerprint=existing.fingerprint,
+                    assigned_port=existing.assigned_port,
+                    paired_at=existing.paired_at,
+                    last_seen_at=now,
+                    model=model or existing.model,
+                )
+                next_devices = dict(self._devices)
+                next_devices[updated.device_id] = updated
+                self._write_devices_dict(next_devices)
+                self._devices[updated.device_id] = updated
+                self._by_pubkey[pubkey_wire] = updated
+                return updated
 
-        fp = ssh_pubkey_openssh_fingerprint(pubkey_wire)
-        short_id = hashlib.sha256(pubkey_wire).hexdigest()[:12]
-        device_id = f"dev-{short_id}"
-        port = self._allocate_port()
-        rec = DeviceRecord(
-            device_id=device_id,
-            label=label or device_id,
-            pubkey_b64=base64.b64encode(pubkey_wire).decode("ascii"),
-            fingerprint=fp,
-            assigned_port=port,
-            paired_at=now,
-            last_seen_at=now,
-            model=model,
-        )
-        self._devices[device_id] = rec
-        self._by_pubkey[pubkey_wire] = rec
-        self._save_devices()
-        return rec
+            fp = ssh_pubkey_openssh_fingerprint(pubkey_wire)
+            short_id = hashlib.sha256(pubkey_wire).hexdigest()[:12]
+            device_id = f"dev-{short_id}"
+            port = self._allocate_port(self._devices)
+            rec = DeviceRecord(
+                device_id=device_id,
+                label=label or device_id,
+                pubkey_b64=base64.b64encode(pubkey_wire).decode("ascii"),
+                fingerprint=fp,
+                assigned_port=port,
+                paired_at=now,
+                last_seen_at=now,
+                model=model,
+            )
+            next_devices = dict(self._devices)
+            next_devices[device_id] = rec
+            self._write_devices_dict(next_devices)
+            self._devices[device_id] = rec
+            self._by_pubkey[pubkey_wire] = rec
+            return rec
 
     def touch_device(self, device_id: str, *, model: str = "") -> None:
-        rec = self._devices.get(device_id)
-        if rec is None:
-            return
-        rec.last_seen_at = time.time()
-        if model:
-            rec.model = model
-        self._save_devices()
+        with _file_lock(self._lock_path):
+            self._load_devices()
+            rec = self._devices.get(device_id)
+            if rec is None:
+                return
+            updated = DeviceRecord(
+                device_id=rec.device_id,
+                label=rec.label,
+                pubkey_b64=rec.pubkey_b64,
+                fingerprint=rec.fingerprint,
+                assigned_port=rec.assigned_port,
+                paired_at=rec.paired_at,
+                last_seen_at=time.time(),
+                model=model or rec.model,
+            )
+            next_devices = dict(self._devices)
+            next_devices[device_id] = updated
+            self._write_devices_dict(next_devices)
+            self._devices[device_id] = updated
+            try:
+                wire = base64.b64decode(updated.pubkey_b64)
+                self._by_pubkey[wire] = updated
+            except Exception:
+                pass
 
     def revoke_device(self, device_id: str) -> DeviceRecord | None:
-        rec = self._devices.pop(device_id, None)
-        if rec is None:
-            return None
-        try:
-            wire = base64.b64decode(rec.pubkey_b64)
-            self._by_pubkey.pop(wire, None)
-        except Exception:
-            pass
-        self._save_devices()
-        return rec
+        with _file_lock(self._lock_path):
+            self._load_devices()
+            rec = self._devices.get(device_id)
+            if rec is None:
+                return None
+            next_devices = dict(self._devices)
+            next_devices.pop(device_id, None)
+            # Persist BEFORE mutating in-memory authorization indexes.
+            self._write_devices_dict(next_devices)
+            self._devices.pop(device_id, None)
+            try:
+                wire = base64.b64decode(rec.pubkey_b64)
+                self._by_pubkey.pop(wire, None)
+            except Exception:
+                pass
+            return rec

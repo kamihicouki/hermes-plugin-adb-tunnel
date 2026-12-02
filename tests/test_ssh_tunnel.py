@@ -186,56 +186,80 @@ def test_go_client_pair_reverse_tunnel_and_zero_ms_eviction(tmp_path: Path):
             echo_srv = await asyncio.start_server(_echo_handler, "127.0.0.1", 0)
             echo_port = echo_srv.sockets[0].getsockname()[1]
 
-            tunnel1 = await asyncio.create_subprocess_exec(
-                str(client_bin),
-                "-config", str(client_cfg),
-                "-target", f"127.0.0.1:{echo_port}",
-                "-keepalive-interval", "30s",
-                "-keepalive-timeout", "10s",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            procs: list[asyncio.subprocess.Process] = []
+            try:
+                tunnel1 = await asyncio.create_subprocess_exec(
+                    str(client_bin),
+                    "-config", str(client_cfg),
+                    "-target", f"127.0.0.1:{echo_port}",
+                    "-keepalive-interval", "30s",
+                    "-keepalive-timeout", "10s",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                procs.append(tunnel1)
 
-            for _ in range(50):
-                snap = server.status_snapshot()
-                if snap["devices"] and snap["devices"][0]["online"]:
-                    break
-                await asyncio.sleep(0.1)
-            assert server.status_snapshot()["devices"][0]["online"] is True
+                for _ in range(50):
+                    snap = server.status_snapshot()
+                    if snap["devices"] and snap["devices"][0]["online"]:
+                        break
+                    await asyncio.sleep(0.1)
+                assert server.status_snapshot()["devices"][0]["online"] is True
 
-            r1, w1 = await asyncio.open_connection("127.0.0.1", assigned_port)
-            w1.write(b"hello-adb-1")
-            await w1.drain()
-            resp1 = await asyncio.wait_for(r1.read(64), timeout=5)
-            assert resp1 == b"ECHO:hello-adb-1"
-            w1.close()
-            await w1.wait_closed()
+                r1, w1 = await asyncio.open_connection("127.0.0.1", assigned_port)
+                w1.write(b"hello-adb-1")
+                await w1.drain()
+                resp1 = await asyncio.wait_for(r1.read(64), timeout=5)
+                assert resp1 == b"ECHO:hello-adb-1"
+                w1.close()
+                await w1.wait_closed()
 
-            # 0ms eviction test: second connection for same device instantly takes over
-            tunnel2 = await asyncio.create_subprocess_exec(
-                str(client_bin),
-                "-config", str(client_cfg),
-                "-target", f"127.0.0.1:{echo_port}",
-                "-keepalive-interval", "30s",
-                "-keepalive-timeout", "10s",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await asyncio.sleep(0.6)
+                # 0ms eviction test: second connection for same device instantly takes over
+                async def _echo2_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                    try:
+                        while True:
+                            data = await reader.read(4096)
+                            if not data:
+                                break
+                            writer.write(b"ECHO2:" + data)
+                            await writer.drain()
+                    finally:
+                        writer.close()
 
-            r2, w2 = await asyncio.open_connection("127.0.0.1", assigned_port)
-            w2.write(b"hello-adb-2")
-            await w2.drain()
-            resp2 = await asyncio.wait_for(r2.read(64), timeout=5)
-            assert resp2 == b"ECHO:hello-adb-2"
-            w2.close()
-            await w2.wait_closed()
+                echo_srv2 = await asyncio.start_server(_echo2_handler, "127.0.0.1", 0)
+                echo_port2 = echo_srv2.sockets[0].getsockname()[1]
+                try:
+                    tunnel2 = await asyncio.create_subprocess_exec(
+                        str(client_bin),
+                        "-config", str(client_cfg),
+                        "-target", f"127.0.0.1:{echo_port2}",
+                        "-keepalive-interval", "30s",
+                        "-keepalive-timeout", "10s",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    procs.append(tunnel2)
+                    await asyncio.sleep(0.6)
 
-            tunnel1.terminate()
-            tunnel2.terminate()
-            await asyncio.wait_for(tunnel1.wait(), timeout=5)
-            await asyncio.wait_for(tunnel2.wait(), timeout=5)
-            echo_srv.close()
+                    r2, w2 = await asyncio.open_connection("127.0.0.1", assigned_port)
+                    w2.write(b"hello-adb-2")
+                    await w2.drain()
+                    resp2 = await asyncio.wait_for(r2.read(64), timeout=5)
+                    assert resp2 == b"ECHO2:hello-adb-2"
+                    w2.close()
+                    await w2.wait_closed()
+                finally:
+                    echo_srv2.close()
+            finally:
+                for p in procs:
+                    if p.returncode is None:
+                        p.terminate()
+                        try:
+                            await asyncio.wait_for(p.wait(), timeout=5)
+                        except asyncio.TimeoutError:
+                            p.kill()
+                            await p.wait()
+                echo_srv.close()
         finally:
             await server.stop()
 

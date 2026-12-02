@@ -28,7 +28,7 @@ echo "[1/6] Building Go arm64 native binary..."
 )
 
 echo "[2/6] Collecting permissive OSS dependencies (Shizuku 13.1.5 + ZXing Core 3.5.4)..."
-GRADLE_CACHE="${HOME}/.gradle/caches/modules-2/files-2.1"
+GRADLE_CACHE="${GRADLE_CACHE:-${HOME}/.gradle/caches/modules-2/files-2.1}"
 SHIZUKU_LIBS=()
 for mod in aidl api provider shared; do
   aar="$(find "${GRADLE_CACHE}/dev.rikka.shizuku/${mod}/13.1.5" -name "*.aar" 2>/dev/null | head -n 1 || true)"

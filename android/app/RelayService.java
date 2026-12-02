@@ -51,8 +51,10 @@ public class RelayService extends Service {
     private static volatile boolean running = false;
 
     private final AtomicBoolean networkReady = new AtomicBoolean(false);
+    private final Object networkLock = new Object();
     private volatile Process tunnelProc;
     private volatile IShellBridge shellBridge;
+    private volatile String activeAdbPubkey = "";
     private Thread supervisorThread;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -69,7 +71,7 @@ public class RelayService extends Service {
         public void onServiceConnected(ComponentName name, IBinder service) {
             shellBridge = IShellBridge.Stub.asInterface(service);
             Log.i(TAG, "Shizuku UserService connected");
-            ensureShizukuAdbd();
+            new Thread(RelayService.this::ensureShizukuAdbd, "HermesAdbdInit").start();
         }
 
         @Override
@@ -146,6 +148,9 @@ public class RelayService extends Service {
             @Override
             public void onAvailable(Network network) {
                 networkReady.set(true);
+                synchronized (networkLock) {
+                    networkLock.notifyAll();
+                }
                 Log.i(TAG, "Network available");
             }
 
@@ -205,21 +210,27 @@ public class RelayService extends Service {
             return;
         }
         try {
-            if (!bridge.isAdbdRunning()) {
-                Provision.Config cfg = Provision.loadConfig(this);
-                String pubkeyPath = cfg != null ? cfg.adbPubkeyPath : Provision.adbPubkeyFile(this).getAbsolutePath();
-                String pubkeyContent = "";
-                java.io.File pubFile = new java.io.File(pubkeyPath);
-                if (pubFile.isFile()) {
-                    try (java.io.FileInputStream fis = new java.io.FileInputStream(pubFile)) {
-                        byte[] buf = new byte[(int) Math.min(pubFile.length(), 4096)];
-                        int n = fis.read(buf);
-                        if (n > 0) {
-                            pubkeyContent = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
-                        }
+            Provision.Config cfg = Provision.loadConfig(this);
+            String pubkeyPath = cfg != null ? cfg.adbPubkeyPath : Provision.adbPubkeyFile(this).getAbsolutePath();
+            String pubkeyContent = "";
+            java.io.File pubFile = new java.io.File(pubkeyPath);
+            if (pubFile.isFile()) {
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(pubFile)) {
+                    byte[] buf = new byte[(int) Math.min(pubFile.length(), 4096)];
+                    int n = fis.read(buf);
+                    if (n > 0) {
+                        pubkeyContent = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
                     }
                 }
-                bridge.startAdbd(Provision.nativeBinaryPath(this), LOCAL_ADBD_ADDR, pubkeyContent);
+            }
+            boolean keyChanged = !pubkeyContent.isEmpty() && !pubkeyContent.equals(activeAdbPubkey);
+            if (keyChanged && bridge.isAdbdRunning()) {
+                bridge.stopAdbd();
+            }
+            if (!bridge.isAdbdRunning() && !pubkeyContent.isEmpty()) {
+                if (bridge.startAdbd(Provision.nativeBinaryPath(this), LOCAL_ADBD_ADDR, pubkeyContent)) {
+                    activeAdbPubkey = pubkeyContent;
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "Failed to ensure Shizuku ADBD", t);
@@ -237,6 +248,19 @@ public class RelayService extends Service {
 
     private void superviseLoop() {
         while (running) {
+            if (!networkReady.get()) {
+                updateStatus("Waiting for network (battery-saving pause)");
+                synchronized (networkLock) {
+                    while (running && !networkReady.get()) {
+                        try {
+                            networkLock.wait();
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             Provision.Config cfg = Provision.loadConfig(this);
             if (cfg == null) {
                 updateStatus("Not paired");
@@ -244,11 +268,6 @@ public class RelayService extends Service {
                 continue;
             }
             ensureShizukuAdbd();
-            if (!networkReady.get()) {
-                updateStatus("Waiting for network (" + cfg.deviceId + ")");
-                sleepQuietly(2000);
-                continue;
-            }
 
             List<String> cmd = new ArrayList<>();
             cmd.add(Provision.nativeBinaryPath(this));
@@ -305,6 +324,9 @@ public class RelayService extends Service {
 
     private void stopAll() {
         running = false;
+        synchronized (networkLock) {
+            networkLock.notifyAll();
+        }
         stopTunnelProcess();
         if (supervisorThread != null) {
             supervisorThread.interrupt();

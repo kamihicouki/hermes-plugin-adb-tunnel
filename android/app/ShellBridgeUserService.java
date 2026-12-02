@@ -6,6 +6,7 @@ package dev.hermes.adbtunnel;
 import android.os.Process;
 import android.util.Log;
 
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -36,6 +37,7 @@ public class ShellBridgeUserService extends IShellBridge.Stub {
             Log.e(TAG, "Cannot start Shizuku ADBD: empty adbkey.pub content");
             return false;
         }
+        java.lang.Process proc = null;
         try {
             List<String> cmd = new ArrayList<>();
             cmd.add(binPath);
@@ -45,14 +47,41 @@ public class ShellBridgeUserService extends IShellBridge.Stub {
             cmd.add("-adb-pubkey-stdin");
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
-            adbdProc = pb.start();
-            try (OutputStream stdin = adbdProc.getOutputStream()) {
+            proc = pb.start();
+            try (OutputStream stdin = proc.getOutputStream()) {
                 stdin.write((pubkeyContent.trim() + "\n").getBytes(StandardCharsets.UTF_8));
                 stdin.flush();
             }
+            // Drain merged stdout/stderr on a lightweight daemon thread to prevent pipe buffer stalls.
+            final InputStream mergedOut = proc.getInputStream();
+            Thread drainer = new Thread(() -> {
+                byte[] buf = new byte[1024];
+                try {
+                    while (mergedOut.read(buf) != -1) {
+                        // discard
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    try {
+                        mergedOut.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "HermesAdbdLogDrainer");
+            drainer.setDaemon(true);
+            drainer.start();
+
+            adbdProc = proc;
             Log.i(TAG, "Started Shizuku ADBD on " + listenAddr + " uid=" + Process.myUid());
             return true;
         } catch (Throwable t) {
+            if (proc != null) {
+                try {
+                    proc.destroyForcibly();
+                } catch (Throwable ignored) {
+                }
+            }
+            adbdProc = null;
             Log.e(TAG, "Failed to start Shizuku ADBD", t);
             return false;
         }

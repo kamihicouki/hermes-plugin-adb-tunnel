@@ -171,7 +171,7 @@ def negotiate_algorithm(client_list: list[str], server_list: tuple[str, ...], ki
     raise SshProtocolError(f"No common {kind} algorithm: client={client_list!r}")
 
 
-def parse_kexinit(payload: bytes) -> dict[str, list[str]]:
+def parse_kexinit(payload: bytes) -> dict[str, object]:
     r = SshReader(payload)
     msg_type = r.read_byte()
     if msg_type != MSG_KEXINIT:
@@ -186,6 +186,10 @@ def parse_kexinit(payload: bytes) -> dict[str, list[str]]:
         "mac_s2c": r.read_name_list(),
         "comp_c2s": r.read_name_list(),
         "comp_s2c": r.read_name_list(),
+        "lang_c2s": r.read_name_list(),
+        "lang_s2c": r.read_name_list(),
+        "first_kex_packet_follows": r.read_bool(),
+        "reserved": r.read_uint32(),
     }
 
 

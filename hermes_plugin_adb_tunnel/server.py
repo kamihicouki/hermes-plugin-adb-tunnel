@@ -80,6 +80,7 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
         "_transport",
         "_scratch",
         "_pending_tx",
+        "_write_paused",
     )
 
     def __init__(self, session: SshTunnelSession, local_id: int) -> None:
@@ -91,6 +92,7 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
         self.local_consumed: int = 0
         self.opened: bool = False
         self.closed: bool = False
+        self._write_paused: bool = False
         self._transport: asyncio.Transport | None = None
         self._scratch = bytearray(CHANNEL_MAX_PACKET)
         self._pending_tx: bytearray = bytearray()
@@ -109,9 +111,14 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
     def on_ssh_open_confirmed(self, remote_id: int, initial_window: int, max_packet: int) -> None:
         if self.closed:
             return
+        if max_packet <= 0:
+            self.close_from_ssh()
+            self._session.send_channel_close(remote_id)
+            self._session.drop_channel(self._local_id)
+            return
         self.remote_id = remote_id
         self.remote_window = initial_window
-        self.remote_max_packet = max(1024, min(max_packet, CHANNEL_MAX_PACKET))
+        self.remote_max_packet = min(max_packet, CHANNEL_MAX_PACKET)
         self.opened = True
         if self._transport is not None and not self._transport.is_closing():
             self._transport.resume_reading()
@@ -145,12 +152,22 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
         self.remote_window += delta
         self.flush_pending_tx()
 
+    def pause_writing(self) -> None:
+        self._write_paused = True
+
+    def resume_writing(self) -> None:
+        self._write_paused = False
+        if not self.closed and self.opened and self.local_consumed >= CHANNEL_WINDOW_REFILL_THRESHOLD:
+            adjust = self.local_consumed
+            self.local_consumed = 0
+            self._session.send_window_adjust(self.remote_id, adjust)
+
     def on_ssh_data(self, data: memoryview) -> None:
         if self.closed or self._transport is None or self._transport.is_closing():
             return
         self._transport.write(data)
         self.local_consumed += len(data)
-        if self.local_consumed >= CHANNEL_WINDOW_REFILL_THRESHOLD:
+        if not self._write_paused and self.local_consumed >= CHANNEL_WINDOW_REFILL_THRESHOLD:
             adjust = self.local_consumed
             self.local_consumed = 0
             self._session.send_window_adjust(self.remote_id, adjust)
@@ -210,7 +227,10 @@ class SshTunnelSession(asyncio.BufferedProtocol):
         self._pending_hdr4: bytes = b""
 
         # Auth & forwarding state
+        self._rx_encrypted = False
+        self._ssh_write_paused = False
         self._authenticated = False
+        self._forward_cancelled = False
         self._device: DeviceRecord | None = None
         self._forward_addr: str = "127.0.0.1"
         self._forward_port: int = 0
@@ -319,6 +339,17 @@ class SshTunnelSession(asyncio.BufferedProtocol):
 
         self._compact_buf()
 
+    def pause_writing(self) -> None:
+        self._ssh_write_paused = True
+        for ch in self._channels.values():
+            if ch._transport is not None and not ch._transport.is_closing():
+                ch._transport.pause_reading()
+
+    def resume_writing(self) -> None:
+        self._ssh_write_paused = False
+        for ch in self._channels.values():
+            ch.flush_pending_tx()
+
     def _send_packet(self, payload: bytes) -> None:
         if self._closed or self._transport is None or self._transport.is_closing():
             return
@@ -347,8 +378,11 @@ class SshTunnelSession(asyncio.BufferedProtocol):
                 raise SshProtocolError("Unexpected NEWKEYS")
             self._rx_cipher = self._pending_rx_cipher
             self._pending_rx_cipher = None
+            self._rx_encrypted = True
             return
         if msg == MSG_SERVICE_REQUEST:
+            if not self._rx_encrypted:
+                raise SshProtocolError("SERVICE_REQUEST before NEWKEYS")
             r = SshReader(payload[1:])
             service = r.read_string()
             if service != b"ssh-userauth":
@@ -356,6 +390,10 @@ class SshTunnelSession(asyncio.BufferedProtocol):
             self._send_packet(bytes([MSG_SERVICE_ACCEPT]) + pack_string(b"ssh-userauth"))
             return
         if msg == MSG_USERAUTH_REQUEST:
+            if not self._rx_encrypted:
+                raise SshProtocolError("USERAUTH_REQUEST before NEWKEYS")
+            if self._authenticated:
+                return
             self._handle_userauth(payload[1:])
             return
 
@@ -517,11 +555,19 @@ class SshTunnelSession(asyncio.BufferedProtocol):
             return
 
         if is_pairing:
-            label = self._server.pairing.validate_token(pair_token, consume=True, client_ip=client_ip)
+            label = self._server.pairing.validate_token(pair_token, consume=False, client_ip=client_ip)
             if label is None:
                 self._send_userauth_failure()
                 return
-            device = self._server.store.register_device(pubkey_wire=pubkey_blob, label=label)
+            try:
+                device = self._server.store.register_device(pubkey_wire=pubkey_blob, label=label)
+            except Exception:
+                logger.exception("Failed to register paired device; preserving pairing token")
+                self._send_userauth_failure()
+                return
+            if self._server.pairing.validate_token(pair_token, consume=True, client_ip=client_ip) is None:
+                self._send_userauth_failure()
+                return
             logger.info("Paired new Android device %s on port %d", device.device_id, device.assigned_port)
         else:
             device = self._server.store.get_by_pubkey(pubkey_blob)
@@ -604,12 +650,14 @@ class SshTunnelSession(asyncio.BufferedProtocol):
             bind_port = r.read_uint32()
             # Record exact address/port the client requested so forwarded-tcpip matches RFC 4254.
             self._forward_addr = bind_addr or "127.0.0.1"
+            self._forward_cancelled = False
             assigned_port = self._device.assigned_port
             self._forward_port = assigned_port if bind_port == 0 else bind_port
             asyncio.get_running_loop().create_task(self._activate_forward(bind_port == 0, want_reply, assigned_port))
             return
 
         if req_name == "cancel-tcpip-forward" and self._device is not None:
+            self._forward_cancelled = True
             self._server.detach_session(self._device.device_id, self)
             if want_reply:
                 self._send_packet(bytes([MSG_REQUEST_SUCCESS]))
@@ -619,13 +667,25 @@ class SshTunnelSession(asyncio.BufferedProtocol):
             self._send_packet(bytes([MSG_REQUEST_FAILURE]))
 
     async def _activate_forward(self, return_port: bool, want_reply: bool, assigned_port: int) -> None:
-        if self._closed or self._device is None:
+        if self._closed or self._device is None or self._forward_cancelled:
+            if want_reply and not self._closed:
+                self._send_packet(bytes([MSG_REQUEST_FAILURE]))
+            return
+        # Re-verify device has not been revoked before attaching loopback forward.
+        if self._server.store.get_by_id(self._device.device_id) is None:
+            if want_reply:
+                self._send_packet(bytes([MSG_REQUEST_FAILURE]))
+            self.close()
             return
         try:
             await self._server._ensure_slot(self._device)
         except Exception:
             logger.exception("Failed to bind persistent slot for %s", self._device.device_id)
             if want_reply:
+                self._send_packet(bytes([MSG_REQUEST_FAILURE]))
+            return
+        if self._closed or self._forward_cancelled or self._server.store.get_by_id(self._device.device_id) is None:
+            if want_reply and not self._closed:
                 self._send_packet(bytes([MSG_REQUEST_FAILURE]))
             return
         if want_reply:
@@ -782,15 +842,25 @@ class AdbTunnelServer:
         if self.is_running:
             return
         self.store.load_or_create_host_key()
-        for dev in self.store.list_devices():
-            await self._ensure_slot(dev)
-        loop = asyncio.get_running_loop()
-        self._ssh_server = await loop.create_server(
-            self._create_session,
-            host=self.config.listen_host,
-            port=self.config.listen_port,
-            reuse_address=True,
-        )
+        opened_slots: list[str] = []
+        try:
+            for dev in self.store.list_devices():
+                if dev.device_id not in self._slots:
+                    await self._ensure_slot(dev)
+                    opened_slots.append(dev.device_id)
+            loop = asyncio.get_running_loop()
+            self._ssh_server = await loop.create_server(
+                self._create_session,
+                host=self.config.listen_host,
+                port=self.config.listen_port,
+                reuse_address=True,
+            )
+        except Exception:
+            for dev_id in opened_slots:
+                slot = self._slots.pop(dev_id, None)
+                if slot is not None:
+                    await slot.stop()
+            raise
         sockets = self._ssh_server.sockets or []
         if sockets:
             self._bound_port = int(sockets[0].getsockname()[1])
@@ -845,6 +915,9 @@ class AdbTunnelServer:
 
     async def revoke_device(self, device_id: str) -> bool:
         rec = self.store.revoke_device(device_id)
+        for sess in list(self._sessions):
+            if sess.device is not None and sess.device.device_id == device_id:
+                sess.evict()
         slot = self._slots.pop(device_id, None)
         if slot is not None:
             await slot.stop()

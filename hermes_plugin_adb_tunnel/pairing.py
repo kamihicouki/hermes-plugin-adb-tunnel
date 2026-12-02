@@ -6,14 +6,13 @@ import hashlib
 import hmac
 import io
 import json
-import os
 from pathlib import Path
 import secrets
 import time
 from typing import Any
 from urllib.parse import urlencode
 
-from .config import _atomic_write_private
+from .config import _atomic_write_private, _file_lock
 
 
 DEFAULT_PAIRING_TTL_SECONDS = 300
@@ -35,6 +34,7 @@ class PairingManager:
 
     def __init__(self, state_dir: Path) -> None:
         self.tokens_path = state_dir / "pairing-tokens.json"
+        self._lock_path = state_dir / ".pairing.lock"
         self._failures_by_ip: dict[str, list[float]] = {}
 
     @staticmethod
@@ -69,17 +69,18 @@ class PairingManager:
         token = secrets.token_urlsafe(18)  # 144 bits of entropy
         now = time.time()
         expires_at = now + ttl
-        items = self._load()
-        items.append(
-            {
-                "token_hash": self._hash_token(token),
-                "label": label.strip()[:64],
-                "created_at": now,
-                "expires_at": expires_at,
-                "used": False,
-            }
-        )
-        self._save(items)
+        with _file_lock(self._lock_path):
+            items = self._load()
+            items.append(
+                {
+                    "token_hash": self._hash_token(token),
+                    "label": label.strip()[:64],
+                    "created_at": now,
+                    "expires_at": expires_at,
+                    "used": False,
+                }
+            )
+            self._save(items)
         return token, expires_at
 
     def _is_rate_limited(self, client_ip: str, now: float) -> bool:
@@ -109,27 +110,28 @@ class PairingManager:
             return None
 
         candidate_hash = self._hash_token(token)
-        items = self._load()
-        matched_idx: int | None = None
-        for idx, item in enumerate(items):
-            if not isinstance(item, dict) or item.get("used"):
-                continue
-            if float(item.get("expires_at", 0.0)) <= now:
-                continue
-            stored_hash = str(item.get("token_hash", ""))
-            if stored_hash and hmac.compare_digest(stored_hash, candidate_hash):
-                matched_idx = idx
-                break
+        with _file_lock(self._lock_path):
+            items = self._load()
+            matched_idx: int | None = None
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict) or item.get("used"):
+                    continue
+                if float(item.get("expires_at", 0.0)) <= now:
+                    continue
+                stored_hash = str(item.get("token_hash", ""))
+                if stored_hash and hmac.compare_digest(stored_hash, candidate_hash):
+                    matched_idx = idx
+                    break
 
-        if matched_idx is None:
-            self._record_failure(ip_key, now)
-            return None
+            if matched_idx is None:
+                self._record_failure(ip_key, now)
+                return None
 
-        label = str(items[matched_idx].get("label", ""))
-        if consume:
-            items[matched_idx]["used"] = True
-            self._save(items)
-        return label
+            label = str(items[matched_idx].get("label", ""))
+            if consume:
+                items[matched_idx]["used"] = True
+                self._save(items)
+            return label
 
 
 def build_pairing_uri(

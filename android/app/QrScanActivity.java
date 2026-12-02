@@ -52,6 +52,8 @@ public class QrScanActivity extends Activity {
     public static final String EXTRA_SCANNED_URI = "scanned_uri";
 
     private TextureView textureView;
+    private final Object cameraLock = new Object();
+    private volatile boolean paused = false;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader imageReader;
@@ -100,6 +102,7 @@ public class QrScanActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        paused = false;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             setResult(RESULT_CANCELED);
             finish();
@@ -133,6 +136,7 @@ public class QrScanActivity extends Activity {
 
     @Override
     protected void onPause() {
+        paused = true;
         closeCamera();
         stopBgThread();
         super.onPause();
@@ -185,20 +189,34 @@ public class QrScanActivity extends Activity {
             mgr.openCamera(backId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
-                    cameraDevice = camera;
+                    synchronized (cameraLock) {
+                        if (paused || isFinishing()) {
+                            camera.close();
+                            return;
+                        }
+                        cameraDevice = camera;
+                    }
                     startPreview();
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
-                    camera.close();
-                    cameraDevice = null;
+                    synchronized (cameraLock) {
+                        camera.close();
+                        if (cameraDevice == camera) {
+                            cameraDevice = null;
+                        }
+                    }
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
-                    camera.close();
-                    cameraDevice = null;
+                    synchronized (cameraLock) {
+                        camera.close();
+                        if (cameraDevice == camera) {
+                            cameraDevice = null;
+                        }
+                    }
                     finish();
                 }
             }, bgHandler);

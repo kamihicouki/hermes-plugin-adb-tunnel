@@ -47,13 +47,14 @@ func openPTY(raw bool) (master *os.File, slave *os.File, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	master = os.NewFile(uintptr(mfd), "/dev/ptmx")
+	masterFile := os.NewFile(uintptr(mfd), "/dev/ptmx")
 	cleanupMaster := true
 	defer func() {
-		if cleanupMaster && master != nil {
-			_ = master.Close()
+		if cleanupMaster && masterFile != nil {
+			_ = masterFile.Close()
 		}
 	}()
+	master = masterFile
 
 	var unlock int32
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), ioctlTIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {

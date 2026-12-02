@@ -28,14 +28,20 @@ def _detect_default_endpoint(listen_port: int) -> str:
         return f"127.0.0.1:{listen_port}"
 
 
+def _parse_optional_int(val: Any, default: int) -> int:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default
+    return int(val)
+
+
 def _config_from_ctx(ctx: Any) -> TunnelConfig:
     listen_host = str(ctx.get_config("listen_host", "0.0.0.0") or "0.0.0.0")
-    listen_port = int(ctx.get_config("listen_port", 2222) or 2222)
+    listen_port = _parse_optional_int(ctx.get_config("listen_port", 2222), 2222)
     public_endpoint = str(ctx.get_config("public_endpoint", "") or "").strip()
-    port_start = int(ctx.get_config("port_range_start", 15401) or 15401)
-    port_end = int(ctx.get_config("port_range_end", 15499) or 15499)
-    keepalive_interval = int(ctx.get_config("keepalive_interval", 55) or 55)
-    keepalive_timeout = int(ctx.get_config("keepalive_timeout", 20) or 20)
+    port_start = _parse_optional_int(ctx.get_config("port_range_start", 15401), 15401)
+    port_end = _parse_optional_int(ctx.get_config("port_range_end", 15499), 15499)
+    keepalive_interval = _parse_optional_int(ctx.get_config("keepalive_interval", 55), 55)
+    keepalive_timeout = _parse_optional_int(ctx.get_config("keepalive_timeout", 20), 20)
     auto_start = bool(ctx.get_config("auto_start", True))
     adb_pubkey_path = str(ctx.get_config("adb_pubkey_path", "") or "").strip()
     return TunnelConfig(
@@ -75,6 +81,7 @@ def register(ctx: Any) -> None:
     """Register the Reverse SSH ADB tunnel server, tools, slash command, and CLI subcommand."""
     cfg = _config_from_ctx(ctx)
     server = AdbTunnelServer(cfg)
+    _start_scheduled = False
 
     async def _run_server() -> None:
         try:
@@ -91,11 +98,23 @@ def register(ctx: Any) -> None:
         except Exception:
             logger.exception("Failed to start Hermes ADB tunnel server")
 
-    if cfg.auto_start:
+    def _ensure_started() -> None:
+        nonlocal _start_scheduled
+        if not cfg.auto_start or _start_scheduled or server.is_running:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            logger.debug("No active event loop yet; deferring ADB tunnel server start")
+            return
+        _start_scheduled = True
         try:
             ctx.spawn_task(_run_server(), name="adb-tunnel-ssh-server")
         except Exception:
-            logger.debug("No active event loop during register(); server will start on demand")
+            _start_scheduled = False
+            logger.debug("ctx.spawn_task unavailable; server will start on demand")
+
+    _ensure_started()
 
     def _on_unload() -> None:
         try:
@@ -108,10 +127,12 @@ def register(ctx: Any) -> None:
 
     # --- Agent Tools ---
     def tool_status(args: dict[str, Any], **_kw: Any) -> str:
+        _ensure_started()
         label = str(args.get("label", "") or "")
         return json.dumps(server.status_snapshot(label=label), ensure_ascii=False, indent=2)
 
     def tool_pair(args: dict[str, Any], **_kw: Any) -> str:
+        _ensure_started()
         label = str(args.get("label", "") or "")
         ttl = int(args.get("ttl_seconds", 300) or 300)
         endpoint = str(args.get("endpoint", "") or "")
@@ -125,6 +146,9 @@ def register(ctx: Any) -> None:
         resolved = server.store.resolve_device(target)
         device_id = resolved.device_id if resolved is not None else target
         rec = server.store.revoke_device(device_id)
+        for sess in list(server._sessions):
+            if sess.device is not None and sess.device.device_id == device_id:
+                sess.evict()
         try:
             loop = asyncio.get_running_loop()
             slot = server._slots.pop(device_id, None)
