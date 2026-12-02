@@ -1,0 +1,13 @@
+{
+  "name": "adb-tunnel",
+  "label": "ADB Tunnel",
+  "description": "Monitor connected Android Reverse SSH ADB clients, issue QR pairing codes, and manage devices.",
+  "icon": "Smartphone",
+  "version": "0.2.0",
+  "tab": {
+    "path": "/adb-tunnel",
+    "position": "end"
+  },
+  "entry": "index.js",
+  "api": "api.py"
+}

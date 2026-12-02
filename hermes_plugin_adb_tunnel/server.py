@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 import json
 import logging
+import os
 import socket
 import struct
 import time
 from typing import Any
 
 from .config import DeviceRecord, TunnelConfig, TunnelStateStore
-from .pairing import PairingManager
+from .control import AlertConfig, AlertStore, control_socket_path, probe_device_adb_health
+from .pairing import PairingManager, build_pairing_uri, render_qr_svg
 from .ssh_proto import (
     MAX_PACKET_SIZE,
     MSG_CHANNEL_CLOSE,
@@ -141,6 +144,7 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
             chunk = bytes(self._pending_tx[:chunk_len])
             del self._pending_tx[:chunk_len]
             self.remote_window -= chunk_len
+            self._session.record_tx(chunk_len)
             self._session.send_channel_data(self.remote_id, chunk)
         if self._transport is not None and not self._transport.is_closing():
             if len(self._pending_tx) > 256 * 1024 or self.remote_window == 0:
@@ -166,6 +170,7 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
         if self.closed or self._transport is None or self._transport.is_closing():
             return
         self._transport.write(data)
+        self._session.record_rx(len(data))
         self.local_consumed += len(data)
         if not self._write_paused and self.local_consumed >= CHANNEL_WINDOW_REFILL_THRESHOLD:
             adjust = self.local_consumed
@@ -732,6 +737,14 @@ class SshTunnelSession(asyncio.BufferedProtocol):
     def send_channel_close(self, remote_id: int) -> None:
         self._send_packet(bytes([MSG_CHANNEL_CLOSE]) + struct.pack(">I", remote_id))
 
+    def record_tx(self, nbytes: int) -> None:
+        if self._device is not None and nbytes > 0:
+            self._server.record_traffic(self._device.device_id, tx=nbytes)
+
+    def record_rx(self, nbytes: int) -> None:
+        if self._device is not None and nbytes > 0:
+            self._server.record_traffic(self._device.device_id, rx=nbytes)
+
     def drop_channel(self, local_id: int) -> None:
         self._channels.pop(local_id, None)
 
@@ -774,6 +787,19 @@ class PersistentDeviceSlot:
         self.device = device
         self.active_session: SshTunnelSession | None = None
         self.listener: asyncio.AbstractServer | None = None
+        self.connected_at: float = 0.0
+        self.offline_since: float = time.time()
+        self.bytes_tx: int = 0
+        self.bytes_rx: int = 0
+        self.reconnect_timestamps: list[float] = []
+        self.eviction_timestamps: list[float] = []
+        self.last_health: dict[str, Any] | None = None
+
+    def prune_24h(self, now: float) -> tuple[int, int]:
+        cutoff = now - 86400.0
+        self.reconnect_timestamps = [t for t in self.reconnect_timestamps if t >= cutoff]
+        self.eviction_timestamps = [t for t in self.eviction_timestamps if t >= cutoff]
+        return len(self.reconnect_timestamps), len(self.eviction_timestamps)
 
     async def start(self) -> None:
         if self.listener is not None:
@@ -807,7 +833,7 @@ class PersistentDeviceSlot:
 
 
 class AdbTunnelServer:
-    """Coordinates the Reverse SSH target listener and persistent per-device loopback pool."""
+    """Coordinates the Reverse SSH target listener, persistent loopback pool, control socket, and alerts."""
 
     def __init__(self, config: TunnelConfig) -> None:
         self.config = config
@@ -817,7 +843,10 @@ class AdbTunnelServer:
             port_end=config.port_range_end,
         )
         self.pairing = PairingManager(config.state_dir)
+        self.alerts = AlertStore(config.state_dir)
         self._ssh_server: asyncio.AbstractServer | None = None
+        self._control_server: asyncio.AbstractServer | None = None
+        self._alert_task: asyncio.Task[None] | None = None
         self._slots: dict[str, PersistentDeviceSlot] = {}
         self._sessions: set[SshTunnelSession] = set()
         self._bound_port: int = config.listen_port
@@ -837,6 +866,12 @@ class AdbTunnelServer:
 
     def unregister_session(self, session: SshTunnelSession) -> None:
         self._sessions.discard(session)
+
+    def record_traffic(self, device_id: str, *, tx: int = 0, rx: int = 0) -> None:
+        slot = self._slots.get(device_id)
+        if slot is not None:
+            slot.bytes_tx += tx
+            slot.bytes_rx += rx
 
     async def start(self) -> None:
         if self.is_running:
@@ -864,6 +899,8 @@ class AdbTunnelServer:
         sockets = self._ssh_server.sockets or []
         if sockets:
             self._bound_port = int(sockets[0].getsockname()[1])
+        await self._start_control_socket()
+        self._alert_task = asyncio.get_running_loop().create_task(self._alert_loop())
         logger.info(
             "Hermes ADB Reverse SSH server listening on %s:%d (fingerprint=%s)",
             self.config.listen_host,
@@ -871,7 +908,159 @@ class AdbTunnelServer:
             self.store.host_fingerprint_openssh(),
         )
 
+    async def _start_control_socket(self) -> None:
+        if not hasattr(asyncio, "start_unix_server"):
+            return
+        sock_path = control_socket_path(self.config.state_dir)
+        try:
+            if sock_path.exists():
+                sock_path.unlink()
+        except OSError:
+            pass
+        try:
+            self._control_server = await asyncio.start_unix_server(self._handle_control_client, path=str(sock_path))
+            os.chmod(sock_path, 0o600)
+        except Exception:
+            logger.warning("Could not bind control socket at %s", sock_path)
+
+    async def _handle_control_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not raw:
+                return
+            req = json.loads(raw.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("invalid request")
+            data = await self._dispatch_control(req)
+            resp = {"ok": True, "data": data}
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        try:
+            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    async def _dispatch_control(self, req: dict[str, Any]) -> Any:
+        cmd = str(req.get("cmd", "")).strip()
+        if cmd == "status":
+            return self.status_snapshot(label=str(req.get("label", "") or ""))
+        if cmd == "pair":
+            label = str(req.get("label", "") or "").strip()
+            ttl = int(req.get("ttl_seconds", 300) or 300)
+            ep = str(req.get("endpoint", "") or "").strip() or self.config.public_endpoint or f"127.0.0.1:{self._bound_port}"
+            token, expires_at = self.pairing.create_token(label=label, ttl_seconds=ttl)
+            uri = build_pairing_uri(
+                endpoint=ep,
+                host_fingerprint_urlsafe=self.store.host_fingerprint_urlsafe(),
+                token=token,
+                label=label,
+            )
+            return {
+                "endpoint": ep,
+                "host_fingerprint": self.store.host_fingerprint_openssh(),
+                "expires_at": int(expires_at),
+                "ttl_seconds": ttl,
+                "pairing_uri": uri,
+                "qr_svg": render_qr_svg(uri),
+            }
+        if cmd == "rename":
+            device_id = str(req.get("device_id", "") or "").strip()
+            new_label = str(req.get("label", "") or "").strip()
+            rec = self.store.rename_device(device_id, new_label)
+            if rec is None:
+                raise ValueError("device not found")
+            slot = self._slots.get(device_id)
+            if slot is not None:
+                slot.device = rec
+            return {"device_id": rec.device_id, "label": rec.label}
+        if cmd == "evict":
+            device_id = str(req.get("device_id", "") or "").strip()
+            evicted = False
+            for sess in list(self._sessions):
+                if sess.device is not None and sess.device.device_id == device_id:
+                    sess.evict()
+                    evicted = True
+            return {"device_id": device_id, "evicted": evicted}
+        if cmd == "revoke":
+            device_id = str(req.get("device_id", "") or "").strip()
+            ok = await self.revoke_device(device_id)
+            return {"device_id": device_id, "revoked": ok}
+        if cmd == "probe_adb":
+            device_id = str(req.get("device_id", "") or "").strip()
+            rec = self.store.get_by_id(device_id)
+            if rec is None:
+                raise ValueError("device not found")
+            health = await asyncio.to_thread(probe_device_adb_health, rec.assigned_port)
+            slot = self._slots.get(device_id)
+            if slot is not None:
+                slot.last_health = health
+            if health.get("model"):
+                self.store.touch_device(device_id, model=str(health["model"]))
+            acfg = self.alerts.load()
+            bat = health.get("battery_level")
+            if acfg.enabled and bat is not None and int(bat) <= acfg.battery_low_threshold:
+                key = f"battery:{device_id}"
+                if self.alerts.should_emit(key, acfg.cooldown_seconds):
+                    self.alerts.record(
+                        kind="low_battery",
+                        device_id=device_id,
+                        label=rec.label,
+                        message=f"Battery low: {bat}% (threshold {acfg.battery_low_threshold}%)",
+                    )
+            return health
+        if cmd == "update_alerts":
+            acfg = AlertConfig(
+                enabled=bool(req.get("enabled", True)),
+                offline_threshold_seconds=int(req.get("offline_threshold_seconds", 300)),
+                battery_low_threshold=int(req.get("battery_low_threshold", 20)),
+                cooldown_seconds=int(req.get("cooldown_seconds", 1800)),
+            )
+            saved = self.alerts.save(acfg)
+            return asdict(saved)
+        raise ValueError(f"unknown command: {cmd}")
+
+    async def _alert_loop(self) -> None:
+        """Server-side offline monitor (purely in-memory; sends zero packets to Android)."""
+        try:
+            while self.is_running:
+                await asyncio.sleep(60)
+                acfg = self.alerts.load()
+                if not acfg.enabled:
+                    continue
+                now = time.time()
+                for dev in self.store.list_devices():
+                    slot = self._slots.get(dev.device_id)
+                    if slot is None or slot.active_session is not None:
+                        self.alerts.clear_key(f"offline:{dev.device_id}")
+                        continue
+                    offline_s = int(max(0.0, now - slot.offline_since))
+                    if offline_s >= acfg.offline_threshold_seconds:
+                        key = f"offline:{dev.device_id}"
+                        if self.alerts.should_emit(key, acfg.cooldown_seconds, now=now):
+                            self.alerts.record(
+                                kind="offline",
+                                device_id=dev.device_id,
+                                label=dev.label,
+                                message=f"Offline for {offline_s // 60}m (threshold {acfg.offline_threshold_seconds // 60}m)",
+                            )
+        except asyncio.CancelledError:
+            return
+
     async def stop(self) -> None:
+        if self._alert_task is not None:
+            self._alert_task.cancel()
+            self._alert_task = None
+        if self._control_server is not None:
+            self._control_server.close()
+            await self._control_server.wait_closed()
+            self._control_server = None
+            try:
+                control_socket_path(self.config.state_dir).unlink(missing_ok=True)
+            except OSError:
+                pass
         for sess in list(self._sessions):
             sess.close()
         self._sessions.clear()
@@ -897,9 +1086,15 @@ class AdbTunnelServer:
 
     async def attach_session(self, device: DeviceRecord, session: SshTunnelSession) -> None:
         slot = await self._ensure_slot(device)
+        now = time.time()
         old = slot.active_session
         slot.active_session = session
+        slot.connected_at = now
+        slot.offline_since = 0.0
+        slot.reconnect_timestamps.append(now)
+        self.alerts.clear_key(f"offline:{device.device_id}")
         if old is not None and old is not session:
+            slot.eviction_timestamps.append(now)
             old.evict()
         logger.info(
             "Device %s online via %s -> 127.0.0.1:%d",
@@ -912,6 +1107,7 @@ class AdbTunnelServer:
         slot = self._slots.get(device_id)
         if slot is not None and slot.active_session is session:
             slot.active_session = None
+            slot.offline_since = time.time()
 
     async def revoke_device(self, device_id: str) -> bool:
         rec = self.store.revoke_device(device_id)
@@ -924,13 +1120,27 @@ class AdbTunnelServer:
         return rec is not None
 
     def status_snapshot(self, *, label: str = "") -> dict[str, Any]:
+        now = time.time()
         filter_key = label.strip().lower()
         devices = []
+        total_tx = 0
+        total_rx = 0
+        total_reconn = 0
+        total_evict = 0
         for dev in self.store.list_devices():
             if filter_key and dev.label.strip().lower() != filter_key and dev.device_id != label.strip():
                 continue
             slot = self._slots.get(dev.device_id)
             online = slot is not None and slot.active_session is not None
+            reconn_24h, evict_24h = slot.prune_24h(now) if slot is not None else (0, 0)
+            tx = slot.bytes_tx if slot is not None else 0
+            rx = slot.bytes_rx if slot is not None else 0
+            uptime_s = int(max(0.0, now - slot.connected_at)) if (online and slot and slot.connected_at > 0) else 0
+            offline_s = int(max(0.0, now - slot.offline_since)) if (not online and slot and slot.offline_since > 0) else 0
+            total_tx += tx
+            total_rx += rx
+            total_reconn += reconn_24h
+            total_evict += evict_24h
             devices.append(
                 {
                     "device_id": dev.device_id,
@@ -942,6 +1152,13 @@ class AdbTunnelServer:
                     "peer": slot.active_session.peer if (slot and slot.active_session) else None,
                     "fingerprint": dev.fingerprint,
                     "last_seen_at": dev.last_seen_at,
+                    "uptime_seconds": uptime_s,
+                    "offline_seconds": offline_s,
+                    "bytes_tx": tx,
+                    "bytes_rx": rx,
+                    "reconnect_count_24h": reconn_24h,
+                    "eviction_count_24h": evict_24h,
+                    "last_health": slot.last_health if slot is not None else None,
                 }
             )
         return {
@@ -952,5 +1169,11 @@ class AdbTunnelServer:
             "host_fingerprint": self.store.host_fingerprint_openssh(),
             "device_count": len(devices),
             "online_count": sum(1 for d in devices if d["online"]),
+            "total_bytes_tx": total_tx,
+            "total_bytes_rx": total_rx,
+            "total_reconnects_24h": total_reconn,
+            "total_evictions_24h": total_evict,
             "devices": devices,
+            "alerts_config": asdict(self.alerts.load()),
+            "alert_history": list(self.alerts.history),
         }

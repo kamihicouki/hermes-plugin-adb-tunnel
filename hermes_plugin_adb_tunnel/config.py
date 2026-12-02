@@ -351,6 +351,36 @@ class TunnelStateStore:
             except Exception:
                 pass
 
+    def rename_device(self, device_id: str, new_label: str) -> DeviceRecord | None:
+        cleaned = new_label.strip()[:64]
+        if not cleaned:
+            raise ValueError("label cannot be empty")
+        with _file_lock(self._lock_path):
+            self._load_devices()
+            rec = self._devices.get(device_id)
+            if rec is None:
+                return None
+            updated = DeviceRecord(
+                device_id=rec.device_id,
+                label=cleaned,
+                pubkey_b64=rec.pubkey_b64,
+                fingerprint=rec.fingerprint,
+                assigned_port=rec.assigned_port,
+                paired_at=rec.paired_at,
+                last_seen_at=rec.last_seen_at,
+                model=rec.model,
+            )
+            next_devices = dict(self._devices)
+            next_devices[device_id] = updated
+            self._write_devices_dict(next_devices)
+            self._devices[device_id] = updated
+            try:
+                wire = base64.b64decode(updated.pubkey_b64)
+                self._by_pubkey[wire] = updated
+            except Exception:
+                pass
+            return updated
+
     def revoke_device(self, device_id: str) -> DeviceRecord | None:
         with _file_lock(self._lock_path):
             self._load_devices()
