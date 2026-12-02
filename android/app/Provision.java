@@ -4,6 +4,8 @@
 package dev.hermes.adbtunnel;
 
 import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -13,10 +15,18 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Manages pairing configuration, Ed25519 key paths, Wireless Debugging identity, and native binary invocations.
@@ -28,6 +38,7 @@ public final class Provision {
     public static final String ADB_PUBKEY_FILE = "adbkey.pub";
     public static final String WIRELESS_KEY_FILE = "wireless_identity.pem";
     public static final String BINARY_NAME = "libhermesadbtunnel.so";
+    private static final String MDNS_CONNECT_TYPE = "_adb-tls-connect._tcp.";
 
     public static final class Config {
         public final String endpoint;
@@ -174,6 +185,121 @@ public final class Provision {
         }
     }
 
+    private static Set<String> localInterfaceAddresses() {
+        Set<String> ips = new HashSet<>();
+        ips.add("127.0.0.1");
+        ips.add("::1");
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr != null && addr.getHostAddress() != null) {
+                        String hostAddr = addr.getHostAddress();
+                        int pct = hostAddr.indexOf('%');
+                        if (pct > 0) {
+                            hostAddr = hostAddr.substring(0, pct);
+                        }
+                        ips.add(hostAddr);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed enumerating local IPs", t);
+        }
+        return ips;
+    }
+
+    /**
+     * Discovers this device's active Wireless Debugging TLS connect port via Android NsdManager
+     * (_adb-tls-connect._tcp.), because getprop service.adb.tls.port is blank on many Android 11+ devices.
+     */
+    public static String discoverWirelessConnectAddr(Context ctx, long timeoutMs) {
+        NsdManager nsd = (NsdManager) ctx.getSystemService(Context.NSD_SERVICE);
+        if (nsd == null) {
+            return null;
+        }
+        Set<String> myIps = localInterfaceAddresses();
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<String> matchedLocal = new AtomicReference<>(null);
+        AtomicReference<String> fallbackAny = new AtomicReference<>(null);
+
+        NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+            @Override
+            public void onDiscoveryStarted(String regType) {
+            }
+
+            @Override
+            public void onServiceFound(NsdServiceInfo serviceInfo) {
+                try {
+                    nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                        @Override
+                        public void onResolveFailed(NsdServiceInfo info, int errorCode) {
+                        }
+
+                        @Override
+                        public void onServiceResolved(NsdServiceInfo info) {
+                            int port = info.getPort();
+                            InetAddress host = info.getHost();
+                            if (port <= 0 || host == null) {
+                                return;
+                            }
+                            String hostIp = host.getHostAddress();
+                            if (hostIp != null) {
+                                int pct = hostIp.indexOf('%');
+                                if (pct > 0) {
+                                    hostIp = hostIp.substring(0, pct);
+                                }
+                            }
+                            Log.i(TAG, "Resolved _adb-tls-connect: " + hostIp + ":" + port);
+                            fallbackAny.compareAndSet(null, "127.0.0.1:" + port);
+                            if (hostIp != null && myIps.contains(hostIp)) {
+                                if (matchedLocal.compareAndSet(null, "127.0.0.1:" + port)) {
+                                    latch.countDown();
+                                }
+                            }
+                        }
+                    });
+                } catch (Throwable t) {
+                    Log.w(TAG, "Nsd resolveService error", t);
+                }
+            }
+
+            @Override
+            public void onServiceLost(NsdServiceInfo serviceInfo) {
+            }
+
+            @Override
+            public void onDiscoveryStopped(String serviceType) {
+            }
+
+            @Override
+            public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                latch.countDown();
+            }
+
+            @Override
+            public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+            }
+        };
+
+        try {
+            nsd.discoverServices(MDNS_CONNECT_TYPE, NsdManager.PROTOCOL_DNS_SD, listener);
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "Nsd discoverServices failed", t);
+        } finally {
+            try {
+                nsd.stopServiceDiscovery(listener);
+            } catch (Throwable ignored) {
+            }
+        }
+        String local = matchedLocal.get();
+        return local != null ? local : fallbackAny.get();
+    }
+
     private static ExecResult runNative(Context ctx, List<String> args) {
         String binPath = nativeBinaryPath(ctx);
         if (!new File(binPath).isFile()) {
@@ -257,9 +383,16 @@ public final class Provision {
     }
 
     public static ExecResult wirelessBootstrap(Context ctx, String connectAddr, String listenAddr) {
+        String target = (connectAddr != null && !connectAddr.isEmpty()) ? connectAddr : "auto";
+        if ("auto".equals(target)) {
+            String discovered = discoverWirelessConnectAddr(ctx, 3500);
+            if (discovered != null && !discovered.isEmpty()) {
+                target = discovered;
+            }
+        }
         List<String> args = new ArrayList<>();
         args.add("-wireless-bootstrap");
-        args.add(connectAddr != null && !connectAddr.isEmpty() ? connectAddr : "auto");
+        args.add(target);
         args.add("-wireless-key");
         args.add(wirelessKeyFile(ctx).getAbsolutePath());
         args.add("-adb-listen");
