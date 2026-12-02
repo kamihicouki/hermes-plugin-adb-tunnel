@@ -1,7 +1,7 @@
 // Copyright 2026 hermes-plugin-adb-tunnel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Generalized non-root Android Reverse SSH ADB tunnel client & Shizuku ADB daemon.
+// Generalized non-root Android Reverse SSH (WebSocket + TCP) ADB tunnel client & UID 2000 local ADBD.
 package main
 
 import (
@@ -19,6 +19,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -30,23 +31,44 @@ import (
 )
 
 const (
-	defaultKeepaliveInterval = 55 * time.Second
-	defaultKeepaliveTimeout  = 15 * time.Second
+	defaultKeepaliveInterval   = 55 * time.Second
+	defaultWSKeepaliveInterval = 40 * time.Second
+	defaultKeepaliveTimeout    = 15 * time.Second
 )
 
 type tunnelConfig struct {
-	Endpoint        string `json:"endpoint"`
-	HostFingerprint string `json:"host_fingerprint"`
-	DeviceID        string `json:"device_id"`
-	AssignedPort    int    `json:"assigned_port"`
-	KeyPath         string `json:"key_path"`
-	AdbPubkeyPath   string `json:"adb_pubkey_path,omitempty"`
+	Endpoint             string `json:"endpoint"`
+	HostFingerprint      string `json:"host_fingerprint"`
+	DeviceID             string `json:"device_id"`
+	AssignedPort         int    `json:"assigned_port"`
+	KeyPath              string `json:"key_path"`
+	AdbPubkeyPath        string `json:"adb_pubkey_path,omitempty"`
+	CfAccessClientID     string `json:"cf_access_client_id,omitempty"`
+	CfAccessClientSecret string `json:"cf_access_client_secret,omitempty"`
 }
 
 type pairInfoResponse struct {
 	DeviceID     string `json:"device_id"`
 	AssignedPort int    `json:"assigned_port"`
 	AdbPubkey    string `json:"adb_pubkey"`
+}
+
+type parsedPairParams struct {
+	Endpoint             string
+	HostFP               string
+	Token                string
+	CfAccessClientID     string
+	CfAccessClientSecret string
+}
+
+func (tc tunnelConfig) wsHeaders() map[string]string {
+	if strings.TrimSpace(tc.CfAccessClientID) == "" || strings.TrimSpace(tc.CfAccessClientSecret) == "" {
+		return nil
+	}
+	return map[string]string{
+		"CF-Access-Client-Id":     strings.TrimSpace(tc.CfAccessClientID),
+		"CF-Access-Client-Secret": strings.TrimSpace(tc.CfAccessClientSecret),
+	}
 }
 
 func writeFileAtomic0600(path string, data []byte) error {
@@ -109,33 +131,84 @@ func deviceModel() string {
 	return m
 }
 
-func parsePairingURI(rawURI string) (endpoint, hostFP, token string, err error) {
-	u, err := url.Parse(strings.TrimSpace(rawURI))
-	if err != nil {
-		// Never include the raw URI (which contains the pairing token) in error messages.
-		return "", "", "", errors.New("invalid pairing URI syntax")
+func resolveEnrollURLIfNeeded(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "http://") {
+		return trimmed, nil
 	}
-	if u.Scheme != "hermes-adb" || u.Host != "pair" {
-		return "", "", "", fmt.Errorf("unsupported URI scheme/host: %s://%s", u.Scheme, u.Host)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", errors.New("invalid enrollment URL")
 	}
 	q := u.Query()
-	endpoint = strings.TrimSpace(q.Get("ep"))
-	hostFP = strings.TrimSpace(q.Get("hk"))
+	q.Set("format", "json")
+	u.RawQuery = q.Encode()
+
+	hc := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequest("GET", u.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("enrollment URL fetch failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("enrollment URL returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if err != nil {
+		return "", err
+	}
+	var obj struct {
+		OK         bool   `json:"ok"`
+		PairingURI string `json:"pairing_uri"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil || !obj.OK || strings.TrimSpace(obj.PairingURI) == "" {
+		return "", errors.New("invalid enrollment JSON response")
+	}
+	return strings.TrimSpace(obj.PairingURI), nil
+}
+
+func parsePairingURI(rawURI string) (parsedPairParams, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil {
+		return parsedPairParams{}, errors.New("invalid pairing URI syntax")
+	}
+	if u.Scheme != "hermes-adb" || u.Host != "pair" {
+		return parsedPairParams{}, fmt.Errorf("unsupported URI scheme/host: %s://%s", u.Scheme, u.Host)
+	}
+	q := u.Query()
+	endpoint := strings.TrimSpace(q.Get("ep"))
+	hostFP := strings.TrimSpace(q.Get("hk"))
 	if hostFP == "" {
 		hostFP = strings.TrimSpace(q.Get("fp"))
 	}
-	token = strings.TrimSpace(q.Get("tk"))
+	token := strings.TrimSpace(q.Get("tk"))
 	if token == "" {
 		token = strings.TrimSpace(q.Get("t"))
 	}
 	if endpoint == "" || hostFP == "" || token == "" {
-		return "", "", "", errors.New("pairing URI missing required parameters (ep, hk, tk)")
+		return parsedPairParams{}, errors.New("pairing URI missing required parameters (ep, hk, tk)")
 	}
-	return endpoint, hostFP, token, nil
+	return parsedPairParams{
+		Endpoint:             endpoint,
+		HostFP:               hostFP,
+		Token:                token,
+		CfAccessClientID:     strings.TrimSpace(q.Get("cid")),
+		CfAccessClientSecret: strings.TrimSpace(q.Get("csc")),
+	}, nil
 }
 
-func runPair(pairURI, keyPath, configPath, adbPubkeyPath string) error {
-	endpoint, hostFP, token, err := parsePairingURI(pairURI)
+func runPair(rawPairInput, keyPath, configPath, adbPubkeyPath string) error {
+	pairURI, err := resolveEnrollURLIfNeeded(rawPairInput)
+	if err != nil {
+		return err
+	}
+	params, err := parsePairingURI(pairURI)
 	if err != nil {
 		return err
 	}
@@ -144,19 +217,28 @@ func runPair(pairURI, keyPath, configPath, adbPubkeyPath string) error {
 		return fmt.Errorf("device key error: %w", err)
 	}
 	cfg := &ssh.ClientConfig{
-		User:              "pair:" + token,
+		User:              "pair:" + params.Token,
 		Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback:   pinnedHostKeyCallback(hostFP),
+		HostKeyCallback:   pinnedHostKeyCallback(params.HostFP),
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 		Timeout:           12 * time.Second,
 	}
-	tcpConn, err := net.DialTimeout("tcp", endpoint, 12*time.Second)
-	if err != nil {
-		return fmt.Errorf("pairing tcp dial failed: %w", err)
+
+	var wsHdrs map[string]string
+	if params.CfAccessClientID != "" && params.CfAccessClientSecret != "" {
+		wsHdrs = map[string]string{
+			"CF-Access-Client-Id":     params.CfAccessClientID,
+			"CF-Access-Client-Secret": params.CfAccessClientSecret,
+		}
 	}
-	defer tcpConn.Close()
-	_ = tcpConn.SetDeadline(time.Now().Add(15 * time.Second))
-	sshConn, chans, reqs, err := ssh.NewClientConn(tcpConn, endpoint, cfg)
+
+	netConn, sshAddr, err := dialTunnelEndpoint(params.Endpoint, wsHdrs, 12*time.Second)
+	if err != nil {
+		return fmt.Errorf("pairing dial failed: %w", err)
+	}
+	defer netConn.Close()
+	_ = netConn.SetDeadline(time.Now().Add(15 * time.Second))
+	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, sshAddr, cfg)
 	if err != nil {
 		return fmt.Errorf("pairing ssh handshake failed: %w", err)
 	}
@@ -165,7 +247,7 @@ func runPair(pairURI, keyPath, configPath, adbPubkeyPath string) error {
 
 	reqBody, _ := json.Marshal(map[string]string{"model": deviceModel()})
 	ok, respPayload, err := client.SendRequest("adb-pair-info@hermes", true, reqBody)
-	_ = tcpConn.SetDeadline(time.Time{})
+	_ = netConn.SetDeadline(time.Time{})
 	if err != nil || !ok {
 		return fmt.Errorf("adb-pair-info@hermes failed (ok=%v err=%v)", ok, err)
 	}
@@ -188,12 +270,14 @@ func runPair(pairURI, keyPath, configPath, adbPubkeyPath string) error {
 	}
 
 	saved := tunnelConfig{
-		Endpoint:        endpoint,
-		HostFingerprint: hostFP,
-		DeviceID:        info.DeviceID,
-		AssignedPort:    info.AssignedPort,
-		KeyPath:         keyPath,
-		AdbPubkeyPath:   adbPubkeyPath,
+		Endpoint:             params.Endpoint,
+		HostFingerprint:      params.HostFP,
+		DeviceID:             info.DeviceID,
+		AssignedPort:         info.AssignedPort,
+		KeyPath:              keyPath,
+		AdbPubkeyPath:        adbPubkeyPath,
+		CfAccessClientID:     params.CfAccessClientID,
+		CfAccessClientSecret: params.CfAccessClientSecret,
 	}
 	if configPath != "" {
 		rawCfg, err := json.MarshalIndent(saved, "", "  ")
@@ -236,23 +320,24 @@ func forwardDirect(remote net.Conn, targetAddr string) {
 
 func runRelayOnce(
 	endpoint string,
+	wsHeaders map[string]string,
 	cfg *ssh.ClientConfig,
 	remotePort int,
 	targetAddr string,
 	keepaliveInterval time.Duration,
 	keepaliveTimeout time.Duration,
 ) error {
-	tcp, err := net.DialTimeout("tcp", endpoint, 10*time.Second)
+	netConn, sshAddr, err := dialTunnelEndpoint(endpoint, wsHeaders, 12*time.Second)
 	if err != nil {
 		return err
 	}
-	defer tcp.Close()
-	_ = tcp.SetDeadline(time.Now().Add(12 * time.Second))
-	conn, chans, reqs, err := ssh.NewClientConn(tcp, endpoint, cfg)
+	defer netConn.Close()
+	_ = netConn.SetDeadline(time.Now().Add(15 * time.Second))
+	conn, chans, reqs, err := ssh.NewClientConn(netConn, sshAddr, cfg)
 	if err != nil {
 		return err
 	}
-	_ = tcp.SetDeadline(time.Time{})
+	_ = netConn.SetDeadline(time.Time{})
 	client := ssh.NewClient(conn, chans, reqs)
 	defer client.Close()
 
@@ -262,7 +347,6 @@ func runRelayOnce(
 		close(stopped)
 	}()
 
-	// LTE-tuned keepalive (default 55s interval / 15s timeout).
 	go func() {
 		ticker := time.NewTicker(keepaliveInterval)
 		defer ticker.Stop()
@@ -309,7 +393,7 @@ func runRelayOnce(
 	}
 }
 
-func runDirectShizukuADBD(listenAddr, pubkeyPath string, pubkeyFromStdin bool) {
+func runLocalADBD(listenAddr, pubkeyPath string, pubkeyFromStdin bool) {
 	if !strings.HasPrefix(listenAddr, "127.0.0.1:") {
 		log.Fatalf("refusing to bind non-loopback address: %s", listenAddr)
 	}
@@ -322,7 +406,7 @@ func runDirectShizukuADBD(listenAddr, pubkeyPath string, pubkeyFromStdin bool) {
 		}
 	} else {
 		if pubkeyPath == "" {
-			log.Fatal("-adb-pubkey or -adb-pubkey-stdin is required for -shizuku-adbd")
+			log.Fatal("-adb-pubkey or -adb-pubkey-stdin is required for -local-adbd")
 		}
 		pubRaw, err = os.ReadFile(pubkeyPath)
 		if err != nil {
@@ -338,32 +422,70 @@ func runDirectShizukuADBD(listenAddr, pubkeyPath string, pubkeyFromStdin bool) {
 		log.Fatalf("failed listening on %s: %v", listenAddr, err)
 	}
 	defer ln.Close()
-	log.Printf("shizuku_adbd_ready addr=%s", ln.Addr().String())
+	log.Printf("local_adbd_ready addr=%s", ln.Addr().String())
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			log.Fatalf("shizuku_adbd accept failed: %v", err)
+			log.Fatalf("local_adbd accept failed: %v", err)
 		}
-		go serveADBConn(conn, allowedKey, startLocalCommand)
+		go handleLocalADBDClient(conn, allowedKey)
 	}
 }
 
 func main() {
-	shizukuADBD := flag.Bool("shizuku-adbd", false, "run local ADB daemon under Shizuku UID 2000")
-	adbListen := flag.String("adb-listen", "127.0.0.1:15555", "loopback listen address for -shizuku-adbd")
-	adbPubkey := flag.String("adb-pubkey", "", "path to host adbkey.pub (written by -pair, read by -shizuku-adbd)")
-	adbPubkeyStdin := flag.Bool("adb-pubkey-stdin", false, "read host adbkey.pub from stdin (for Shizuku UID 2000)")
+	localADBD := flag.Bool("local-adbd", false, "run local ADB daemon on loopback (UID 2000)")
+	legacyADBD := flag.Bool("shizuku-adbd", false, "alias for -local-adbd")
+	pingADBD := flag.Bool("ping-adbd", false, "check whether -local-adbd is responsive on -adb-listen")
+	adbListen := flag.String("adb-listen", "127.0.0.1:15555", "loopback listen address for -local-adbd")
+	adbPubkey := flag.String("adb-pubkey", "", "path to host adbkey.pub (written by -pair, read by -local-adbd)")
+	adbPubkeyStdin := flag.Bool("adb-pubkey-stdin", false, "read host adbkey.pub from stdin")
 
-	pairURI := flag.String("pair", "", "one-time QR pairing URI (hermes-adb://pair?...)")
+	wirelessPairAddr := flag.String("wireless-pair", "", "Android 11+ Wireless Debugging pairing host:port")
+	wirelessCode := flag.String("wireless-code", "", "6-digit Wireless Debugging pairing code")
+	wirelessBootstrapAddr := flag.String("wireless-bootstrap", "", "Wireless Debugging TLS connect host:port (or 'auto')")
+	wirelessKey := flag.String("wireless-key", "", "path to persistent client wireless_identity.pem")
+	appPkg := flag.String("app-pkg", "", "Android applicationId for self-granting permissions during bootstrap")
+
+	pairURI := flag.String("pair", "", "one-time QR pairing URI (hermes-adb://pair?...) or HTTPS enroll URL")
 	keyFile := flag.String("key", "", "device Ed25519 private key path")
 	configFile := flag.String("config", "", "path to tunnel_config.json")
 	targetAddr := flag.String("target", "127.0.0.1:15555", "local ADB daemon target address")
-	keepaliveInterval := flag.Duration("keepalive-interval", defaultKeepaliveInterval, "SSH keepalive interval")
+	keepaliveInterval := flag.Duration("keepalive-interval", 0, "SSH keepalive interval (0 = auto 40s WS / 55s TCP)")
 	keepaliveTimeout := flag.Duration("keepalive-timeout", defaultKeepaliveTimeout, "SSH keepalive timeout")
 	flag.Parse()
 
-	if *shizukuADBD {
-		runDirectShizukuADBD(*adbListen, *adbPubkey, *adbPubkeyStdin)
+	if *pingADBD {
+		if pingLocalADBD(*adbListen) {
+			fmt.Println("PONG")
+			return
+		}
+		os.Exit(1)
+	}
+
+	if *localADBD || *legacyADBD {
+		runLocalADBD(*adbListen, *adbPubkey, *adbPubkeyStdin)
+		return
+	}
+
+	if *wirelessPairAddr != "" {
+		if *wirelessKey == "" {
+			log.Fatal("-wireless-pair requires -wireless-key")
+		}
+		if err := runWirelessPair(*wirelessPairAddr, *wirelessCode, *wirelessKey); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("WIRELESS_PAIR_OK")
+		return
+	}
+
+	if *wirelessBootstrapAddr != "" {
+		if *wirelessKey == "" || *adbPubkey == "" {
+			log.Fatal("-wireless-bootstrap requires -wireless-key and -adb-pubkey")
+		}
+		if err := runWirelessBootstrap(*wirelessBootstrapAddr, *wirelessKey, *adbListen, *adbPubkey, *appPkg); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("WIRELESS_BOOTSTRAP_OK")
 		return
 	}
 
@@ -405,6 +527,13 @@ func main() {
 	}
 
 	kaInt := *keepaliveInterval
+	if kaInt <= 0 {
+		if isWebSocketEndpoint(tc.Endpoint) {
+			kaInt = defaultWSKeepaliveInterval
+		} else {
+			kaInt = defaultKeepaliveInterval
+		}
+	}
 	if kaInt < 15*time.Second {
 		kaInt = 15 * time.Second
 	}
@@ -413,10 +542,11 @@ func main() {
 		kaOut = 5 * time.Second
 	}
 
+	wsHdrs := tc.wsHeaders()
 	backoff := 2 * time.Second
 	for {
 		start := time.Now()
-		err := runRelayOnce(tc.Endpoint, cfg, tc.AssignedPort, *targetAddr, kaInt, kaOut)
+		err := runRelayOnce(tc.Endpoint, wsHdrs, cfg, tc.AssignedPort, *targetAddr, kaInt, kaOut)
 		if time.Since(start) > 30*time.Second {
 			backoff = 2 * time.Second
 		} else {

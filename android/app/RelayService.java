@@ -8,10 +8,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -20,6 +18,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.IBinder;
+import android.provider.Settings;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -29,18 +28,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import rikka.shizuku.Shizuku;
-
 /**
- * Foreground service maintaining:
- * 1. Shizuku UID 2000 in-process ADB daemon on 127.0.0.1:15555
- * 2. Network-gated Reverse SSH tunnel to the paired Hermes server
+ * Shizuku-free foreground service maintaining:
+ * 1. Detached UID 2000 local ADB daemon (bootstrapped via Android 11+ Wireless Debugging A_STLS)
+ * 2. Network-gated Reverse SSH tunnel (WebSocket wss:// or TCP) to the paired Hermes server
  */
 public class RelayService extends Service {
     private static final String TAG = "HermesAdbRelay";
     private static final String CHANNEL_ID = "hermes_adb_tunnel";
     private static final int NOTIFICATION_ID = 15401;
-    private static final String DEFAULT_LOCAL_ADBD_ADDR = "127.0.0.1:15555";
 
     public static final String ACTION_START = "dev.hermes.adbtunnel.ACTION_START";
     public static final String ACTION_STOP = "dev.hermes.adbtunnel.ACTION_STOP";
@@ -53,29 +49,10 @@ public class RelayService extends Service {
     private final AtomicBoolean networkReady = new AtomicBoolean(false);
     private final Object networkLock = new Object();
     private volatile Process tunnelProc;
-    private volatile IShellBridge shellBridge;
-    private volatile String activeAdbPubkey = "";
     private Thread supervisorThread;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
-
-    private Shizuku.UserServiceArgs shizukuArgs;
-    private String localAdbdAddr = DEFAULT_LOCAL_ADBD_ADDR;
-
-    private final ServiceConnection shizukuConn = new ServiceConnection() {
-        @Override
-        public void onServiceConnected(ComponentName name, IBinder service) {
-            shellBridge = IShellBridge.Stub.asInterface(service);
-            Log.i(TAG, "Shizuku UserService connected");
-            new Thread(RelayService.this::ensureShizukuAdbd, "HermesAdbdInit").start();
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            shellBridge = null;
-            Log.w(TAG, "Shizuku UserService disconnected");
-        }
-    };
+    private String localAdbdAddr = "127.0.0.1:15555";
 
     public static String getCurrentStatus() {
         return currentStatus;
@@ -88,17 +65,7 @@ public class RelayService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        String pkg = getPackageName();
-        if (!"dev.hermes.adbtunnel".equals(pkg)) {
-            int port = 15556 + (Math.abs(pkg.hashCode()) % 40);
-            localAdbdAddr = "127.0.0.1:" + port;
-        }
-        shizukuArgs = new Shizuku.UserServiceArgs(
-                new ComponentName(pkg, ShellBridgeUserService.class.getName()))
-                .daemon(false)
-                .processNameSuffix("adbd")
-                .debuggable(false)
-                .version(1);
+        localAdbdAddr = Provision.localAdbdAddrForPackage(this);
         createNotificationChannel();
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         registerNetworkCallback();
@@ -115,14 +82,13 @@ public class RelayService extends Service {
 
         Provision.Config cfg = Provision.loadConfig(this);
         if (cfg == null) {
-            updateStatus("Not paired — scan QR code first");
+            updateStatus("Not paired — scan 1-QR code first");
             stopSelf();
             return START_NOT_STICKY;
         }
 
         running = true;
         startForegroundWithNotification("Starting tunnel to " + cfg.endpoint);
-        bindShizukuIfReady();
         startSupervisor();
         return START_STICKY;
     }
@@ -198,50 +164,50 @@ public class RelayService extends Service {
         }
     }
 
-    private void bindShizukuIfReady() {
-        try {
-            if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                Shizuku.bindUserService(shizukuArgs, shizukuConn);
-            } else {
-                Log.w(TAG, "Shizuku not active or permission not granted");
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "Shizuku bind error", t);
+    private boolean isWifiConnected() {
+        if (connectivityManager == null) {
+            return false;
         }
+        Network active = connectivityManager.getActiveNetwork();
+        if (active == null) {
+            return false;
+        }
+        NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(active);
+        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
     }
 
-    private void ensureShizukuAdbd() {
-        IShellBridge bridge = shellBridge;
-        if (bridge == null) {
-            bindShizukuIfReady();
+    /**
+     * Ensures UID 2000 local ADBD is running without Shizuku.
+     * If WRITE_SECURE_SETTINGS was granted during initial bootstrap and Wi-Fi is active,
+     * automatically enables adb_wifi_enabled after reboot and launches -local-adbd via A_STLS.
+     */
+    private void ensureLocalAdbd() {
+        if (Provision.pingLocalAdbd(this, localAdbdAddr)) {
+            return;
+        }
+        if (!Provision.hasWirelessIdentity(this)) {
+            Log.i(TAG, "Local ADBD not running and wireless identity not paired yet");
             return;
         }
         try {
-            Provision.Config cfg = Provision.loadConfig(this);
-            String pubkeyPath = cfg != null ? cfg.adbPubkeyPath : Provision.adbPubkeyFile(this).getAbsolutePath();
-            String pubkeyContent = "";
-            java.io.File pubFile = new java.io.File(pubkeyPath);
-            if (pubFile.isFile()) {
-                try (java.io.FileInputStream fis = new java.io.FileInputStream(pubFile)) {
-                    byte[] buf = new byte[(int) Math.min(pubFile.length(), 4096)];
-                    int n = fis.read(buf);
-                    if (n > 0) {
-                        pubkeyContent = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
-                    }
-                }
-            }
-            boolean keyChanged = !pubkeyContent.isEmpty() && !pubkeyContent.equals(activeAdbPubkey);
-            if (keyChanged && bridge.isAdbdRunning()) {
-                bridge.stopAdbd();
-            }
-            if (!bridge.isAdbdRunning() && !pubkeyContent.isEmpty()) {
-                if (bridge.startAdbd(Provision.nativeBinaryPath(this), localAdbdAddr, pubkeyContent)) {
-                    activeAdbPubkey = pubkeyContent;
+            if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED
+                    && isWifiConnected()) {
+                int enabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
+                if (enabled == 0) {
+                    Log.i(TAG, "Enabling adb_wifi_enabled via WRITE_SECURE_SETTINGS for reboot auto-recovery");
+                    Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
+                    sleepQuietly(1500);
                 }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to ensure Shizuku ADBD", t);
-            shellBridge = null;
+            Log.w(TAG, "adb_wifi_enabled auto-enable skipped", t);
+        }
+
+        Provision.ExecResult res = Provision.wirelessBootstrap(this, "auto", localAdbdAddr);
+        if (res.ok) {
+            Log.i(TAG, "Local UID 2000 ADBD bootstrapped at " + localAdbdAddr);
+        } else {
+            Log.w(TAG, "Local ADBD auto-bootstrap pending: " + res.output);
         }
     }
 
@@ -274,7 +240,7 @@ public class RelayService extends Service {
                 sleepQuietly(3000);
                 continue;
             }
-            ensureShizukuAdbd();
+            ensureLocalAdbd();
 
             List<String> cmd = new ArrayList<>();
             cmd.add(Provision.nativeBinaryPath(this));
@@ -282,10 +248,6 @@ public class RelayService extends Service {
             cmd.add(Provision.configFile(this).getAbsolutePath());
             cmd.add("-target");
             cmd.add(localAdbdAddr);
-            cmd.add("-keepalive-interval");
-            cmd.add("55s");
-            cmd.add("-keepalive-timeout");
-            cmd.add("15s");
 
             try {
                 updateStatus("Connecting to " + cfg.endpoint + " (" + cfg.deviceId + " -> :" + cfg.assignedPort + ")");
@@ -338,18 +300,6 @@ public class RelayService extends Service {
         if (supervisorThread != null) {
             supervisorThread.interrupt();
             supervisorThread = null;
-        }
-        IShellBridge bridge = shellBridge;
-        if (bridge != null) {
-            try {
-                bridge.stopAdbd();
-            } catch (Throwable ignored) {
-            }
-            try {
-                Shizuku.unbindUserService(shizukuArgs, shizukuConn, true);
-            } catch (Throwable ignored) {
-            }
-            shellBridge = null;
         }
         updateStatus("Stopped");
     }

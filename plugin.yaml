@@ -1,7 +1,7 @@
 manifest_version: 2
 name: adb-tunnel
 label: ADB Reverse SSH Tunnel
-version: 0.1.0
+version: 0.2.0
 description: Reverse SSH target server and QR pairing for non-root Android ADB access.
 author: Nishikawa Daisaku
 license: Apache-2.0
@@ -27,6 +27,22 @@ config_schema:
     type: integer
     default: 2222
     description: "TCP port for the Reverse SSH target server."
+  http_listen_host:
+    type: string
+    default: "127.0.0.1"
+    description: "Local bind address for the Cloudflare Tunnel HTTP/WebSocket listener."
+  http_listen_port:
+    type: integer
+    default: 15400
+    description: "Local TCP port for /adb-tunnel/{ws,enroll/*,health} (0 disables)."
+  public_base_url:
+    type: string
+    default: ""
+    description: "Public HTTPS base URL used to build 1-QR enrollment links."
+  enroll_mode:
+    type: string
+    default: "landing"
+    description: "Default 1-QR enrollment mode (landing or dynamic)."
   public_endpoint:
     type: string
     default: ""

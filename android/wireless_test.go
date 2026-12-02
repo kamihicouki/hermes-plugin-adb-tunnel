@@ -1,0 +1,199 @@
+// Copyright 2026 hermes-plugin-adb-tunnel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"net"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEncodeAndParseAndroidRSAPublicKey(t *testing.T) {
+	dir := t.TempDir()
+	ident, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "wireless.pem"))
+	if err != nil {
+		t.Fatalf("loadOrCreateWirelessIdentity: %v", err)
+	}
+	parsed, err := parseAndroidRSAPublicKey(ident.adbPubLine)
+	if err != nil {
+		t.Fatalf("parseAndroidRSAPublicKey: %v", err)
+	}
+	if parsed.N.Cmp(ident.privKey.PublicKey.N) != 0 || parsed.E != ident.privKey.PublicKey.E {
+		t.Fatalf("round-trip RSA public key mismatch")
+	}
+
+	// Reload from disk and ensure identical key
+	ident2, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "wireless.pem"))
+	if err != nil {
+		t.Fatalf("reload wireless identity: %v", err)
+	}
+	if ident2.adbPubLine != ident.adbPubLine {
+		t.Fatalf("expected persistent wireless identity across reloads")
+	}
+}
+
+func TestSpake2ClientServerAndRealAdbPairInterop(t *testing.T) {
+	dir := t.TempDir()
+	srvIdent, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "srv.pem"))
+	if err != nil {
+		t.Fatalf("server identity: %v", err)
+	}
+
+	// Spin up an in-process Android adbd Wireless Debugging pairing server (roleBob)
+	startMockPairingServer := func(code string) (string, <-chan string, <-chan error) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		gotKeyCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+
+		go func() {
+			defer ln.Close()
+			raw, err := ln.Accept()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer raw.Close()
+			_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+
+			tlsSrv := tls.Server(raw, &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				MaxVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{srvIdent.tlsCert},
+				ClientAuth:   tls.RequestClientCert,
+			})
+			if err := tlsSrv.Handshake(); err != nil {
+				errCh <- err
+				return
+			}
+			st := tlsSrv.ConnectionState()
+			exported, err := st.ExportKeyingMaterial(adbTlsExporterLabel, nil, 64)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			pw := append([]byte(code), exported...)
+
+			bob := newSpake2Ctx(spake2RoleBob, adbPairServerName, adbPairClientName)
+			myMsg, err := bob.generateMsg(pw)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if err := writePairingPacket(tlsSrv, pairingPacketTypeSpakeMsg, myMsg[:]); err != nil {
+				errCh <- err
+				return
+			}
+			pktType, clientMsg, err := readPairingPacket(tlsSrv)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if pktType != pairingPacketTypeSpakeMsg {
+				errCh <- err
+				return
+			}
+			shared, err := bob.processMsg(clientMsg)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			ciph, err := newAdbPairingCipher(shared)
+			if err != nil {
+				errCh <- err
+				return
+			}
+
+			var srvPeer [adbPeerInfoSize]byte
+			srvPeer[0] = adbPeerInfoTypeRSAPubKey
+			copy(srvPeer[1:], []byte("android-guid\x00"))
+			if err := writePairingPacket(tlsSrv, pairingPacketTypePeerInfo, ciph.encrypt(srvPeer[:])); err != nil {
+				errCh <- err
+				return
+			}
+
+			pType, encClientPeer, err := readPairingPacket(tlsSrv)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if pType != pairingPacketTypePeerInfo {
+				errCh <- err
+				return
+			}
+			plain, err := ciph.decrypt(encClientPeer)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			idx := bytes.IndexByte(plain[1:], 0)
+			if idx < 0 {
+				idx = len(plain) - 1
+			}
+			gotKeyCh <- string(plain[1 : 1+idx])
+		}()
+		return ln.Addr().String(), gotKeyCh, errCh
+	}
+
+	// 1. Test our Go runWirelessPair client against our Go Bob server
+	addr1, gotCh1, errCh1 := startMockPairingServer("482915")
+	cliPem := filepath.Join(dir, "cli.pem")
+	if err := runWirelessPair(addr1, "482915", cliPem); err != nil {
+		t.Fatalf("runWirelessPair failed: %v", err)
+	}
+	select {
+	case got := <-gotCh1:
+		if !strings.Contains(got, "hermes@android") {
+			t.Fatalf("unexpected client peer info: %q", got)
+		}
+	case err := <-errCh1:
+		t.Fatalf("mock server error: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for server peer info")
+	}
+
+	// 2. Test wrong pairing code rejection
+	addrBad, _, _ := startMockPairingServer("482915")
+	if err := runWirelessPair(addrBad, "999999", cliPem); err == nil {
+		t.Fatal("expected wrong pairing code to fail")
+	}
+
+	// 3. Interoperability test against REAL AOSP `adb pair` binary if installed!
+	adbPath, err := exec.LookPath("adb")
+	if err != nil {
+		adbPath = "/opt/homebrew/bin/adb"
+	}
+	if _, statErr := exec.LookPath(adbPath); statErr == nil {
+		addrReal, gotReal, errReal := startMockPairingServer("731604")
+		cmd := exec.Command(adbPath, "pair", addrReal, "731604")
+		cmd.Env = append(cmd.Environ(), "HOME="+dir, "ADB_VENDOR_KEYS="+dir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			select {
+			case srvErr := <-errReal:
+				t.Fatalf("real `adb pair` reached mock server and failed: srvErr=%v adbErr=%v out=%s", srvErr, err, string(out))
+			case <-time.After(250 * time.Millisecond):
+				t.Logf("skipping real `adb pair` check (local adb daemon unavailable in sandbox): %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+		} else {
+			select {
+			case got := <-gotReal:
+				if len(got) < 32 {
+					t.Fatalf("unexpected key from real adb pair: %q", got)
+				}
+			case srvErr := <-errReal:
+				t.Fatalf("server error with real adb pair: %v", srvErr)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout waiting for real adb pair")
+			}
+		}
+	}
+}

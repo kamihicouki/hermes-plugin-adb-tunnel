@@ -25,20 +25,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import rikka.shizuku.Shizuku;
-
 public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 1001;
     private static final int REQ_QR_SCAN = 1002;
-    private static final int REQ_SHIZUKU = 1003;
     private static final int REQ_NOTIF = 1004;
 
     private TextView statusView;
     private TextView configView;
     private EditText uriInput;
-
-    private final Shizuku.OnRequestPermissionResultListener shizukuPermListener =
-            (requestCode, grantResult) -> runOnUiThread(this::refreshUi);
+    private String lastHandledDeepLink = "";
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
         @Override
@@ -50,7 +45,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Shizuku.addRequestPermissionResultListener(shizukuPermListener);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(0xFF121212);
@@ -67,7 +61,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Non-root Reverse SSH ADB Companion (Apache-2.0)");
+        subtitle.setText("Shizuku-Free Reverse SSH (WS/TCP) ADB Companion");
         subtitle.setTextSize(13f);
         subtitle.setTextColor(0xFFAAAAAA);
         subtitle.setPadding(0, 8, 0, 32);
@@ -75,7 +69,7 @@ public class MainActivity extends Activity {
 
         statusView = new TextView(this);
         statusView.setTextColor(0xFF80CBC4);
-        statusView.setTextSize(14f);
+        statusView.setTextSize(13f);
         statusView.setTypeface(Typeface.MONOSPACE);
         statusView.setBackgroundColor(0xFF1E1E1E);
         statusView.setPadding(28, 24, 28, 24);
@@ -90,28 +84,31 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams cfgLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cfgLp.topMargin = 16;
-        cfgLp.bottomMargin = 28;
+        cfgLp.bottomMargin = 24;
         root.addView(configView, cfgLp);
 
-        Button scanBtn = makeButton("Scan Pairing QR Code", v -> launchQrScanner());
+        Button scanBtn = makeButton("1. Scan 1-QR / Pairing QR", v -> launchQrScanner());
         root.addView(scanBtn);
 
         uriInput = new EditText(this);
-        uriInput.setHint("hermes-adb://pair?...");
+        uriInput.setHint("hermes-adb://pair?... or https://.../adb-tunnel/enroll/...");
         uriInput.setHintTextColor(0xFF777777);
         uriInput.setTextColor(Color.WHITE);
         uriInput.setTextSize(13f);
         uriInput.setSingleLine(true);
         LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        inLp.topMargin = 16;
+        inLp.topMargin = 14;
         root.addView(uriInput, inLp);
 
-        Button pairUriBtn = makeButton("Pair via URI", v -> startPairing(uriInput.getText().toString()));
+        Button pairUriBtn = makeButton("Pair via URI / Enroll URL", v -> startPairing(uriInput.getText().toString()));
         root.addView(pairUriBtn);
 
-        Button shizukuBtn = makeButton("Grant Shizuku Permission", v -> requestShizukuPermission());
-        root.addView(shizukuBtn);
+        Button wirelessPairBtn = makeButton("2. Pair Wireless Debugging (Notification)", v -> startWirelessPairing());
+        root.addView(wirelessPairBtn);
+
+        Button bootstrapBtn = makeButton("3. Bootstrap Local ADBD Now", v -> runBootstrapNow());
+        root.addView(bootstrapBtn);
 
         Button dozeBtn = makeButton("Allow Unrestricted Battery (Doze)", v -> requestIgnoreBatteryOptimizations());
         root.addView(dozeBtn);
@@ -138,10 +135,26 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        handleIncomingIntent(intent);
     }
 
     private void handleIncomingIntent(Intent intent) {
-        // Security: never auto-pair from external Intents without explicit user confirmation.
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
+            return;
+        }
+        Uri data = intent.getData();
+        if (data == null) {
+            return;
+        }
+        String raw = data.toString();
+        if (raw.startsWith("hermes-adb://pair?") && !raw.equals(lastHandledDeepLink)) {
+            lastHandledDeepLink = raw;
+            if (uriInput != null) {
+                uriInput.setText(raw);
+            }
+            // Always prompt explicit user confirmation showing endpoint + host key fingerprint.
+            startPairing(raw);
+        }
     }
 
     @Override
@@ -163,12 +176,6 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         super.onPause();
-    }
-
-    @Override
-    protected void onDestroy() {
-        Shizuku.removeRequestPermissionResultListener(shizukuPermListener);
-        super.onDestroy();
     }
 
     private Button makeButton(String text, android.view.View.OnClickListener listener) {
@@ -211,12 +218,36 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startPairing(String uri) {
-        if (uri == null || !uri.trim().startsWith("hermes-adb://pair?")) {
-            Toast.makeText(this, "Enter or scan a valid hermes-adb://pair?... URI", Toast.LENGTH_SHORT).show();
+    private void startPairing(String rawInput) {
+        if (rawInput == null || rawInput.trim().isEmpty()) {
+            Toast.makeText(this, "Enter or scan a pairing URI or 1-QR Enroll URL", Toast.LENGTH_SHORT).show();
             return;
         }
-        String trimmed = uri.trim();
+        String trimmed = rawInput.trim();
+        if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+            statusView.setText("Resolving 1-QR enrollment URL...");
+            new Thread(() -> {
+                String resolved = Provision.resolveEnrollUrlToPairingUri(trimmed);
+                runOnUiThread(() -> {
+                    if (resolved == null) {
+                        Toast.makeText(this, "Enrollment URL expired or unreachable", Toast.LENGTH_LONG).show();
+                        refreshUi();
+                        return;
+                    }
+                    uriInput.setText(resolved);
+                    confirmAndPairUri(resolved);
+                });
+            }).start();
+            return;
+        }
+        confirmAndPairUri(trimmed);
+    }
+
+    private void confirmAndPairUri(String trimmed) {
+        if (!trimmed.startsWith("hermes-adb://pair?")) {
+            Toast.makeText(this, "Expected hermes-adb://pair?... URI", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Uri parsed = Uri.parse(trimmed);
         String ep = parsed.getQueryParameter("ep");
         String hk = parsed.getQueryParameter("hk");
@@ -250,21 +281,39 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void requestShizukuPermission() {
-        try {
-            if (!Shizuku.pingBinder()) {
-                Toast.makeText(this, "Shizuku service is not running. Start Shizuku first.", Toast.LENGTH_LONG).show();
-                return;
-            }
-            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                Toast.makeText(this, "Shizuku permission already granted", Toast.LENGTH_SHORT).show();
-            } else {
-                Shizuku.requestPermission(REQ_SHIZUKU);
-            }
-        } catch (Throwable t) {
-            Toast.makeText(this, "Shizuku error: " + t.getMessage(), Toast.LENGTH_LONG).show();
+    private void startWirelessPairing() {
+        Intent svc = new Intent(this, WirelessAdbPairingService.class);
+        svc.setAction(WirelessAdbPairingService.ACTION_START_SEARCH);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
         }
-        refreshUi();
+        Toast.makeText(this, "Pairing notification started. Opening Developer Options...", Toast.LENGTH_LONG).show();
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        } catch (Throwable t) {
+            Toast.makeText(this, "Open Settings -> Developer Options -> Wireless debugging", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void runBootstrapNow() {
+        if (!Provision.isPaired(this)) {
+            Toast.makeText(this, "Pair with Hermes server first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        statusView.setText("Bootstrapping local UID 2000 ADBD...");
+        new Thread(() -> {
+            String localAddr = Provision.localAdbdAddrForPackage(this);
+            Provision.ExecResult res = Provision.wirelessBootstrap(this, "auto", localAddr);
+            runOnUiThread(() -> {
+                Toast.makeText(this, res.ok ? "Local ADBD running on " + localAddr : res.output, Toast.LENGTH_LONG).show();
+                refreshUi();
+                if (res.ok) {
+                    startRelayService();
+                }
+            });
+        }).start();
     }
 
     private void requestIgnoreBatteryOptimizations() {
@@ -284,7 +333,7 @@ public class MainActivity extends Activity {
 
     private void startRelayService() {
         if (!Provision.isPaired(this)) {
-            Toast.makeText(this, "Scan a pairing QR code first", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Scan a 1-QR code first", Toast.LENGTH_SHORT).show();
             return;
         }
         Intent svc = new Intent(this, RelayService.class);
@@ -305,25 +354,35 @@ public class MainActivity extends Activity {
     }
 
     private void refreshUi() {
-        boolean shizukuAlive = false;
-        boolean shizukuGranted = false;
-        try {
-            shizukuAlive = Shizuku.pingBinder();
-            shizukuGranted = shizukuAlive && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
-        } catch (Throwable ignored) {
-        }
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         boolean dozeExempt = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        boolean hasWireless = Provision.hasWirelessIdentity(this);
+        boolean hasSecureSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
+                == PackageManager.PERMISSION_GRANTED;
+        String localAddr = Provision.localAdbdAddrForPackage(this);
 
         statusView.setText(
-                "Tunnel:  " + RelayService.getCurrentStatus() + "\n"
-                        + "Shizuku: " + (shizukuGranted ? "GRANTED" : (shizukuAlive ? "NEEDS PERMISSION" : "NOT RUNNING")) + "\n"
-                        + "Battery: " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
+                "Tunnel:    " + RelayService.getCurrentStatus() + "\n"
+                        + "LocalADB:  checking " + localAddr + "...\n"
+                        + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
+                        + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
+                        + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
         );
+
+        new Thread(() -> {
+            boolean adbdAlive = Provision.pingLocalAdbd(this, localAddr);
+            runOnUiThread(() -> statusView.setText(
+                    "Tunnel:    " + RelayService.getCurrentStatus() + "\n"
+                            + "LocalADB:  " + (adbdAlive ? ("RUNNING (" + localAddr + ")") : "STOPPED (pair/bootstrap below)") + "\n"
+                            + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
+                            + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
+                            + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
+            ));
+        }).start();
 
         Provision.Config cfg = Provision.loadConfig(this);
         if (cfg == null) {
-            configView.setText("Pairing: NOT PAIRED\nRun `hermes adb-tunnel pair` on your server and scan the QR code.");
+            configView.setText("Pairing: NOT PAIRED\nScan the 1-QR code from Hermes Dashboard / Telegram / CLI.");
         } else {
             configView.setText(
                     "Paired Endpoint: " + cfg.endpoint + "\n"

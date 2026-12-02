@@ -1,23 +1,21 @@
+// Copyright 2026 hermes-plugin-adb-tunnel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math/big"
 	"net"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -50,8 +48,7 @@ const (
 	shellV2CloseStdin       byte = 4
 	shellV2WindowSizeChange byte = 5
 
-	shizukuMagicConnect = "HMSHZ1\x00\x00"
-	shizukuMagicPing    = "HMPING\x00\x00"
+	localAdbdPingMagic = "HMPING\x00\x00"
 )
 
 type runningCmd interface {
@@ -616,32 +613,34 @@ func runStreamSession(
 	sendCLSE(s)
 }
 
-func decodeBridgeTokenHex(text string) ([]byte, error) {
-	trimmed := strings.TrimSpace(text)
-	if len(trimmed) != 64 {
-		return nil, errors.New("invalid bridge token length")
-	}
-	raw, err := hex.DecodeString(trimmed)
-	if err != nil || len(raw) != 32 {
-		return nil, errors.New("invalid bridge token hex")
-	}
-	return raw, nil
+type prefixedNetConn struct {
+	net.Conn
+	prefix io.Reader
 }
 
-func pingShizukuBridge(address string, token []byte) bool {
-	if len(token) != 32 {
-		return false
+func (p *prefixedNetConn) Read(b []byte) (int, error) {
+	if p.prefix != nil {
+		n, err := p.prefix.Read(b)
+		if n > 0 {
+			return n, nil
+		}
+		if errors.Is(err, io.EOF) {
+			p.prefix = nil
+		} else if err != nil {
+			return 0, err
+		}
 	}
-	conn, err := net.DialTimeout("tcp", address, 800*time.Millisecond)
+	return p.Conn.Read(b)
+}
+
+func pingLocalADBD(address string) bool {
+	conn, err := net.DialTimeout("tcp", address, 700*time.Millisecond)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
-	var req [40]byte
-	copy(req[:8], shizukuMagicPing)
-	copy(req[8:40], token)
-	if _, err := conn.Write(req[:]); err != nil {
+	_ = conn.SetDeadline(time.Now().Add(700 * time.Millisecond))
+	if _, err := conn.Write([]byte(localAdbdPingMagic)); err != nil {
 		return false
 	}
 	var resp [4]byte
@@ -651,66 +650,24 @@ func pingShizukuBridge(address string, token []byte) bool {
 	return string(resp[:]) == "PONG"
 }
 
-func runShizukuADBD() {
-	reader := bufio.NewReader(os.Stdin)
-	tokenLine, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		log.Fatal("bridge token unreadable")
-	}
-	token, err := decodeBridgeTokenHex(tokenLine)
+func handleLocalADBDClient(conn net.Conn, allowedKey *rsa.PublicKey) {
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var magic [8]byte
+	n, err := io.ReadFull(conn, magic[:])
 	if err != nil {
-		log.Fatal(err)
-	}
-	pubLine, err := reader.ReadString('\n')
-	if err != nil && (!errors.Is(err, io.EOF) || strings.TrimSpace(pubLine) == "") {
-		log.Fatal("host adb public key unreadable")
-	}
-	allowedKey, err := parseAndroidRSAPublicKey(pubLine)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer ln.Close()
-	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok || tcpAddr.Port < 1024 || tcpAddr.Port > 65535 || tcpAddr.Port == 5555 {
-		log.Fatal("unexpected shizuku ADB listener port")
-	}
-	fmt.Printf("PORT %d\n", tcpAddr.Port)
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			log.Fatal(err)
-		}
-		go handleBridgeClient(conn, token, allowedKey)
-	}
-}
-
-func handleBridgeClient(conn net.Conn, token []byte, allowedKey *rsa.PublicKey) {
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var hdr [40]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		_ = conn.Close()
 		return
 	}
-	if subtle.ConstantTimeCompare(hdr[8:40], token) != 1 {
-		_ = conn.Close()
-		return
-	}
-	magic := string(hdr[:8])
-	switch magic {
-	case shizukuMagicPing:
+	if string(magic[:n]) == localAdbdPingMagic {
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		_, _ = conn.Write([]byte("PONG"))
 		_ = conn.Close()
-	case shizukuMagicConnect:
-		_ = conn.SetReadDeadline(time.Time{})
-		serveADBConn(conn, allowedKey, startLocalCommand)
-	default:
-		_ = conn.Close()
+		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
+	wrapped := &prefixedNetConn{
+		Conn:   conn,
+		prefix: bytes.NewReader(magic[:n]),
+	}
+	serveADBConn(wrapped, allowedKey, startLocalCommand)
 }

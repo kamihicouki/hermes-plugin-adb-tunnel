@@ -19,9 +19,20 @@ _PLUGIN_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, _PLUGIN_ROOT)
 
-from hermes_plugin_adb_tunnel.config import TunnelConfig, TunnelStateStore, default_state_dir
+from hermes_plugin_adb_tunnel.config import (
+    TunnelStateStore,
+    default_state_dir,
+    derive_ws_endpoint_from_base_url,
+    load_runtime_metadata,
+    normalize_public_base_url,
+)
 from hermes_plugin_adb_tunnel.control import AlertConfig, AlertStore, probe_device_adb_health, query_control_socket
-from hermes_plugin_adb_tunnel.pairing import PairingManager, build_pairing_uri, render_qr_svg
+from hermes_plugin_adb_tunnel.pairing import (
+    PairingManager,
+    build_enroll_url,
+    build_pairing_uri,
+    render_qr_svg,
+)
 from hermes_plugin_adb_tunnel.plugin import _detect_default_endpoint
 
 router = APIRouter()
@@ -29,8 +40,9 @@ router = APIRouter()
 
 class PairRequest(BaseModel):
     label: str = Field(default="", max_length=64)
-    ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    ttl_seconds: int = Field(default=600, ge=30, le=3600)
     endpoint: str = Field(default="", max_length=256)
+    mode: str = Field(default="", max_length=16)
 
 
 class RenameRequest(BaseModel):
@@ -51,6 +63,7 @@ def _state_dir() -> Path:
 def _fallback_status(state_dir: Path) -> dict[str, Any]:
     store = TunnelStateStore(state_dir)
     alerts = AlertStore(state_dir)
+    rt = load_runtime_metadata(state_dir)
     devices = [
         {
             "device_id": d.device_id,
@@ -74,9 +87,15 @@ def _fallback_status(state_dir: Path) -> dict[str, Any]:
     ]
     return {
         "running": False,
-        "listen_host": "0.0.0.0",
-        "listen_port": 2222,
-        "public_endpoint": "",
+        "listen_host": str(rt.get("listen_host", "0.0.0.0") or "0.0.0.0"),
+        "listen_port": int(rt.get("listen_port", 2222) or 2222),
+        "http_listen_host": str(rt.get("http_listen_host", "127.0.0.1") or "127.0.0.1"),
+        "http_listen_port": int(rt.get("http_listen_port", 0) or 0),
+        "public_endpoint": str(rt.get("public_endpoint", "") or ""),
+        "public_base_url": str(rt.get("public_base_url", "") or ""),
+        "enroll_mode": str(rt.get("enroll_mode", "landing") or "landing"),
+        "apk_available": (state_dir / "app.apk").is_file(),
+        "dual_defense_configured": False,
         "host_fingerprint": store.host_fingerprint_openssh(),
         "device_count": len(devices),
         "online_count": 0,
@@ -110,30 +129,44 @@ async def create_pairing(req: PairRequest) -> dict[str, Any]:
             "label": req.label.strip(),
             "ttl_seconds": req.ttl_seconds,
             "endpoint": req.endpoint.strip(),
+            "mode": req.mode.strip(),
         },
     )
     if resp and resp.get("ok"):
         return resp["data"]
 
-    # Fallback when control socket is unavailable: generate token directly in shared state_dir.
     def _local_pair() -> dict[str, Any]:
         store = TunnelStateStore(sdir)
         pm = PairingManager(sdir)
-        ep = req.endpoint.strip() or _detect_default_endpoint(2222)
-        token, expires_at = pm.create_token(label=req.label.strip(), ttl_seconds=req.ttl_seconds)
+        rt = load_runtime_metadata(sdir)
+        base_url = normalize_public_base_url(str(rt.get("public_base_url", "") or ""))
+        eff_mode = "dynamic" if (req.mode or str(rt.get("enroll_mode", "landing"))).strip().lower() == "dynamic" else "landing"
+        ep = (
+            req.endpoint.strip()
+            or str(rt.get("public_endpoint", "") or "").strip()
+            or derive_ws_endpoint_from_base_url(base_url)
+            or _detect_default_endpoint(int(rt.get("listen_port", 2222) or 2222))
+        )
+        token, expires_at = pm.create_token(label=req.label.strip(), ttl_seconds=req.ttl_seconds, mode=eff_mode)
         uri = build_pairing_uri(
             endpoint=ep,
             host_fingerprint_urlsafe=store.host_fingerprint_urlsafe(),
             token=token,
             label=req.label.strip(),
         )
+        enroll_url = build_enroll_url(public_base_url=base_url, token=token, mode=eff_mode) if base_url else ""
+        qr_target = enroll_url or uri
         return {
             "endpoint": ep,
+            "public_base_url": base_url,
+            "enroll_mode": eff_mode,
+            "enroll_url": enroll_url,
+            "qr_target": qr_target,
             "host_fingerprint": store.host_fingerprint_openssh(),
             "expires_at": int(expires_at),
             "ttl_seconds": req.ttl_seconds,
             "pairing_uri": uri,
-            "qr_svg": render_qr_svg(uri),
+            "qr_svg": render_qr_svg(qr_target),
         }
 
     return await asyncio.to_thread(_local_pair)
@@ -171,7 +204,6 @@ async def evict_device(device_id: str) -> dict[str, Any]:
 
 @router.post("/devices/{device_id}/probe")
 async def probe_device(device_id: str) -> dict[str, Any]:
-    """On-demand ADB health & battery probe (zero background polling)."""
     sdir = _state_dir()
     resp = await asyncio.to_thread(
         query_control_socket,

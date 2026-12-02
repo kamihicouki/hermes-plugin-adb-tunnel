@@ -1,4 +1,4 @@
-"""Zero-copy asyncio.BufferedProtocol Reverse SSH target server with 0ms eviction."""
+"""Zero-copy asyncio.BufferedProtocol Reverse SSH target server with HTTP/WS enrollment & 0ms eviction."""
 from __future__ import annotations
 
 import asyncio
@@ -11,9 +11,23 @@ import struct
 import time
 from typing import Any
 
-from .config import DeviceRecord, TunnelConfig, TunnelStateStore
+from .config import (
+    DeviceRecord,
+    TunnelConfig,
+    TunnelStateStore,
+    _atomic_write_private,
+    save_runtime_metadata,
+)
 from .control import AlertConfig, AlertStore, control_socket_path, probe_device_adb_health
-from .pairing import PairingManager, build_pairing_uri, render_qr_svg
+from .http_ws import HttpWsEnrollmentProtocol
+from .pairing import (
+    PairingManager,
+    build_enroll_url,
+    build_pairing_uri,
+    render_qr_png_bytes,
+    render_qr_svg,
+    render_qr_terminal,
+)
 from .ssh_proto import (
     MAX_PACKET_SIZE,
     MSG_CHANNEL_CLOSE,
@@ -108,7 +122,6 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-        # Pause until SSH CHANNEL_OPEN_CONFIRMATION arrives.
         self._transport.pause_reading()
 
     def on_ssh_open_confirmed(self, remote_id: int, initial_window: int, max_packet: int) -> None:
@@ -203,7 +216,7 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
 
 
 class SshTunnelSession(asyncio.BufferedProtocol):
-    """Single Android client SSHv2 reverse-tunnel session."""
+    """Single Android client SSHv2 reverse-tunnel session (raw TCP or WebSocket)."""
 
     def __init__(self, server: AdbTunnelServer) -> None:
         self._server = server
@@ -214,7 +227,6 @@ class SshTunnelSession(asyncio.BufferedProtocol):
         self._offset = 0
         self._closed = False
 
-        # SSH transport state
         self._banner_received = False
         self._client_banner = b""
         self._server_kexinit = build_kexinit_payload()
@@ -231,7 +243,6 @@ class SshTunnelSession(asyncio.BufferedProtocol):
         self._pending_pkt_len: int | None = None
         self._pending_hdr4: bytes = b""
 
-        # Auth & forwarding state
         self._rx_encrypted = False
         self._ssh_write_paused = False
         self._authenticated = False
@@ -455,7 +466,6 @@ class SshTunnelSession(asyncio.BufferedProtocol):
                 self.send_channel_close(ch.remote_id)
                 ch.close_from_ssh()
         elif msg == MSG_CHANNEL_OPEN:
-            # Deny all client-initiated channel opens (no shell/exec/direct-tcpip).
             r = SshReader(payload[1:])
             _ = r.read_string()
             sender_ch = r.read_uint32()
@@ -477,7 +487,6 @@ class SshTunnelSession(asyncio.BufferedProtocol):
         self._cipher_s2c_alg = negotiate_algorithm(parsed["cipher_s2c"], SUPPORTED_CIPHERS, "cipher_s2c")
         _ = negotiate_algorithm(parsed["comp_c2s"], SUPPORTED_COMPRESSION, "comp_c2s")
         _ = negotiate_algorithm(parsed["comp_s2c"], SUPPORTED_COMPRESSION, "comp_s2c")
-        # If this is a re-key after initial session establishment, send fresh server KEXINIT
         if self._session_id is not None:
             self._server_kexinit = build_kexinit_payload()
             self._send_packet(self._server_kexinit)
@@ -653,7 +662,6 @@ class SshTunnelSession(asyncio.BufferedProtocol):
         if req_name == "tcpip-forward" and self._device is not None:
             bind_addr = r.read_string().decode("ascii", errors="replace")
             bind_port = r.read_uint32()
-            # Record exact address/port the client requested so forwarded-tcpip matches RFC 4254.
             self._forward_addr = bind_addr or "127.0.0.1"
             self._forward_cancelled = False
             assigned_port = self._device.assigned_port
@@ -676,7 +684,6 @@ class SshTunnelSession(asyncio.BufferedProtocol):
             if want_reply and not self._closed:
                 self._send_packet(bytes([MSG_REQUEST_FAILURE]))
             return
-        # Re-verify device has not been revoked before attaching loopback forward.
         if self._server.store.get_by_id(self._device.device_id) is None:
             if want_reply:
                 self._send_packet(bytes([MSG_REQUEST_FAILURE]))
@@ -833,7 +840,7 @@ class PersistentDeviceSlot:
 
 
 class AdbTunnelServer:
-    """Coordinates the Reverse SSH target listener, persistent loopback pool, control socket, and alerts."""
+    """Coordinates Reverse SSH (TCP & WebSocket), 1-QR enrollment HTTP server, loopback pool, and alerts."""
 
     def __init__(self, config: TunnelConfig) -> None:
         self.config = config
@@ -845,11 +852,13 @@ class AdbTunnelServer:
         self.pairing = PairingManager(config.state_dir)
         self.alerts = AlertStore(config.state_dir)
         self._ssh_server: asyncio.AbstractServer | None = None
+        self._http_server: asyncio.AbstractServer | None = None
         self._control_server: asyncio.AbstractServer | None = None
         self._alert_task: asyncio.Task[None] | None = None
         self._slots: dict[str, PersistentDeviceSlot] = {}
         self._sessions: set[SshTunnelSession] = set()
         self._bound_port: int = config.listen_port
+        self._bound_http_port: int = max(0, config.http_listen_port)
 
     @property
     def is_running(self) -> bool:
@@ -859,10 +868,16 @@ class AdbTunnelServer:
     def bound_port(self) -> int:
         return self._bound_port
 
-    def _create_session(self) -> SshTunnelSession:
+    @property
+    def bound_http_port(self) -> int:
+        return self._bound_http_port
+
+    def create_session(self) -> SshTunnelSession:
         sess = SshTunnelSession(self)
         self._sessions.add(sess)
         return sess
+
+    _create_session = create_session
 
     def unregister_session(self, session: SshTunnelSession) -> None:
         self._sessions.discard(session)
@@ -872,6 +887,70 @@ class AdbTunnelServer:
         if slot is not None:
             slot.bytes_tx += tx
             slot.bytes_rx += rx
+
+    def default_pairing_endpoint(self) -> str:
+        return self.config.resolved_public_endpoint(fallback_port=self._bound_port)
+
+    def build_pairing_uri_for_token(
+        self,
+        token: str,
+        *,
+        label: str = "",
+        endpoint: str = "",
+    ) -> str:
+        ep = endpoint.strip() or self.default_pairing_endpoint()
+        return build_pairing_uri(
+            endpoint=ep,
+            host_fingerprint_urlsafe=self.store.host_fingerprint_urlsafe(),
+            token=token,
+            label=label,
+            cf_access_client_id=self.config.cf_access_client_id,
+            cf_access_client_secret=self.config.cf_access_client_secret,
+        )
+
+    def issue_pairing_bundle(
+        self,
+        *,
+        label: str = "",
+        ttl_seconds: int = 600,
+        endpoint: str = "",
+        mode: str = "",
+    ) -> dict[str, Any]:
+        raw_mode = (mode or self.config.enroll_mode or "landing").strip().lower()
+        eff_mode = "dynamic" if raw_mode == "dynamic" else "landing"
+        ep = endpoint.strip() or self.default_pairing_endpoint()
+        token, expires_at = self.pairing.create_token(
+            label=label,
+            ttl_seconds=ttl_seconds,
+            mode=eff_mode,
+        )
+        uri = self.build_pairing_uri_for_token(token, label=label, endpoint=ep)
+        base_url = self.config.resolved_public_base_url()
+        enroll_url = (
+            build_enroll_url(public_base_url=base_url, token=token, mode=eff_mode)
+            if base_url
+            else ""
+        )
+        qr_target = enroll_url or uri
+        qr_png_path = self.config.state_dir / "latest-pair-qr.png"
+        try:
+            _atomic_write_private(qr_png_path, render_qr_png_bytes(qr_target))
+        except Exception:
+            logger.debug("Could not write latest-pair-qr.png", exc_info=True)
+        return {
+            "endpoint": ep,
+            "public_base_url": base_url,
+            "enroll_mode": eff_mode,
+            "enroll_url": enroll_url,
+            "qr_target": qr_target,
+            "host_fingerprint": self.store.host_fingerprint_openssh(),
+            "expires_at": int(expires_at),
+            "ttl_seconds": ttl_seconds,
+            "pairing_uri": uri,
+            "qr_svg": render_qr_svg(qr_target),
+            "qr_terminal": render_qr_terminal(qr_target),
+            "qr_png_path": str(qr_png_path),
+        }
 
     async def start(self) -> None:
         if self.is_running:
@@ -885,26 +964,57 @@ class AdbTunnelServer:
                     opened_slots.append(dev.device_id)
             loop = asyncio.get_running_loop()
             self._ssh_server = await loop.create_server(
-                self._create_session,
+                self.create_session,
                 host=self.config.listen_host,
                 port=self.config.listen_port,
                 reuse_address=True,
             )
+            if self.config.http_listen_port != 0:
+                bind_http_port = 0 if self.config.http_listen_port < 0 else self.config.http_listen_port
+                self._http_server = await loop.create_server(
+                    lambda: HttpWsEnrollmentProtocol(self),
+                    host=self.config.http_listen_host or "127.0.0.1",
+                    port=bind_http_port,
+                    reuse_address=True,
+                )
         except Exception:
+            if self._ssh_server is not None:
+                self._ssh_server.close()
+                await self._ssh_server.wait_closed()
+                self._ssh_server = None
             for dev_id in opened_slots:
                 slot = self._slots.pop(dev_id, None)
                 if slot is not None:
                     await slot.stop()
             raise
+
         sockets = self._ssh_server.sockets or []
         if sockets:
             self._bound_port = int(sockets[0].getsockname()[1])
+        if self._http_server is not None and self._http_server.sockets:
+            self._bound_http_port = int(self._http_server.sockets[0].getsockname()[1])
+
+        save_runtime_metadata(
+            self.config.state_dir,
+            {
+                "listen_host": self.config.listen_host,
+                "listen_port": self._bound_port,
+                "http_listen_host": self.config.http_listen_host,
+                "http_listen_port": self._bound_http_port,
+                "public_endpoint": self.default_pairing_endpoint(),
+                "public_base_url": self.config.resolved_public_base_url(),
+                "enroll_mode": self.config.enroll_mode,
+            },
+        )
+
         await self._start_control_socket()
         self._alert_task = asyncio.get_running_loop().create_task(self._alert_loop())
         logger.info(
-            "Hermes ADB Reverse SSH server listening on %s:%d (fingerprint=%s)",
+            "Hermes ADB Reverse SSH server listening on %s:%d (http_ws=%s:%d fingerprint=%s)",
             self.config.listen_host,
             self._bound_port,
+            self.config.http_listen_host,
+            self._bound_http_port,
             self.store.host_fingerprint_openssh(),
         )
 
@@ -949,23 +1059,10 @@ class AdbTunnelServer:
             return self.status_snapshot(label=str(req.get("label", "") or ""))
         if cmd == "pair":
             label = str(req.get("label", "") or "").strip()
-            ttl = int(req.get("ttl_seconds", 300) or 300)
-            ep = str(req.get("endpoint", "") or "").strip() or self.config.public_endpoint or f"127.0.0.1:{self._bound_port}"
-            token, expires_at = self.pairing.create_token(label=label, ttl_seconds=ttl)
-            uri = build_pairing_uri(
-                endpoint=ep,
-                host_fingerprint_urlsafe=self.store.host_fingerprint_urlsafe(),
-                token=token,
-                label=label,
-            )
-            return {
-                "endpoint": ep,
-                "host_fingerprint": self.store.host_fingerprint_openssh(),
-                "expires_at": int(expires_at),
-                "ttl_seconds": ttl,
-                "pairing_uri": uri,
-                "qr_svg": render_qr_svg(uri),
-            }
+            ttl = int(req.get("ttl_seconds", 600) or 600)
+            ep = str(req.get("endpoint", "") or "").strip()
+            mode = str(req.get("mode", "") or "").strip()
+            return self.issue_pairing_bundle(label=label, ttl_seconds=ttl, endpoint=ep, mode=mode)
         if cmd == "rename":
             device_id = str(req.get("device_id", "") or "").strip()
             new_label = str(req.get("label", "") or "").strip()
@@ -1023,7 +1120,6 @@ class AdbTunnelServer:
         raise ValueError(f"unknown command: {cmd}")
 
     async def _alert_loop(self) -> None:
-        """Server-side offline monitor (purely in-memory; sends zero packets to Android)."""
         try:
             while self.is_running:
                 await asyncio.sleep(60)
@@ -1061,6 +1157,12 @@ class AdbTunnelServer:
                 control_socket_path(self.config.state_dir).unlink(missing_ok=True)
             except OSError:
                 pass
+        if self._http_server is not None:
+            self._http_server.close()
+            if hasattr(self._http_server, "close_clients"):
+                self._http_server.close_clients()
+            await self._http_server.wait_closed()
+            self._http_server = None
         for sess in list(self._sessions):
             sess.close()
         self._sessions.clear()
@@ -1165,7 +1267,15 @@ class AdbTunnelServer:
             "running": self.is_running,
             "listen_host": self.config.listen_host,
             "listen_port": self._bound_port,
-            "public_endpoint": self.config.public_endpoint,
+            "http_listen_host": self.config.http_listen_host,
+            "http_listen_port": self._bound_http_port,
+            "public_endpoint": self.default_pairing_endpoint(),
+            "public_base_url": self.config.resolved_public_base_url(),
+            "enroll_mode": self.config.enroll_mode,
+            "apk_available": self.config.resolved_apk_path() is not None,
+            "dual_defense_configured": bool(
+                self.config.cf_access_client_id.strip() and self.config.cf_access_client_secret.strip()
+            ),
             "host_fingerprint": self.store.host_fingerprint_openssh(),
             "device_count": len(devices),
             "online_count": sum(1 for d in devices if d["online"]),

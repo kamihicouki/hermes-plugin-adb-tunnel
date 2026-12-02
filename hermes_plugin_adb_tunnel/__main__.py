@@ -7,10 +7,9 @@ import json
 import logging
 from pathlib import Path
 import signal
-import sys
 
-from .config import TunnelConfig, default_state_dir
-from .pairing import build_pairing_uri, render_qr_svg, render_qr_terminal
+from .config import TunnelConfig, default_state_dir, load_runtime_metadata
+from .control import query_control_socket
 from .plugin import _detect_default_endpoint
 from .server import AdbTunnelServer
 
@@ -18,15 +17,23 @@ from .server import AdbTunnelServer
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hermes-adb-tunnel",
-        description="Low-power Reverse SSH ADB target server & QR pairing CLI.",
+        description="Low-power Reverse SSH ADB target server (TCP + WebSocket) & 1-QR onboarding CLI.",
     )
     p.add_argument("--state-dir", default=str(default_state_dir()))
     p.add_argument("--listen-host", default="0.0.0.0")
     p.add_argument("--listen-port", type=int, default=2222)
+    p.add_argument("--http-listen-host", default="127.0.0.1")
+    p.add_argument("--http-listen-port", type=int, default=0)
     p.add_argument("--public-endpoint", default="")
+    p.add_argument("--public-base-url", default="")
+    p.add_argument("--apk-path", default="")
+    p.add_argument("--enroll-mode", choices=["landing", "dynamic"], default="landing")
+    p.add_argument("--cf-access-client-id", default="")
+    p.add_argument("--cf-access-client-secret", default="")
+    p.add_argument("--require-cf-service-token", action="store_true")
     p.add_argument("--port-range-start", type=int, default=15401)
     p.add_argument("--port-range-end", type=int, default=15499)
-    p.add_argument("--keepalive-interval", type=int, default=55)
+    p.add_argument("--keepalive-interval", type=int, default=45)
     p.add_argument("--keepalive-timeout", type=int, default=20)
     p.add_argument("--adb-pubkey", default="")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -35,10 +42,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("serve", help="Run the Reverse SSH target server in the foreground")
     p_list = sub.add_parser("list", help="List paired devices and assigned loopback ports")
     p_list.add_argument("--label", default="", help="Optional device label or device_id filter")
-    p_pair = sub.add_parser("pair", help="Issue a one-time pairing token and print QR code")
+    p_pair = sub.add_parser("pair", help="Issue a one-time 1-QR onboarding URL & pairing token")
     p_pair.add_argument("--label", default="")
     p_pair.add_argument("--endpoint", default="")
-    p_pair.add_argument("--ttl", type=int, default=300)
+    p_pair.add_argument("--mode", choices=["landing", "dynamic"], default="")
+    p_pair.add_argument("--ttl", type=int, default=600)
     p_pair.add_argument("--svg-out", default="", help="Optional path to save QR as SVG")
     p_pair.add_argument("--json", action="store_true", dest="as_json")
     p_res = sub.add_parser("resolve", help="Resolve device label or device_id to 127.0.0.1:<port>")
@@ -69,15 +77,25 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    state_dir = Path(args.state_dir).expanduser()
+    rt = load_runtime_metadata(state_dir)
     cfg = TunnelConfig(
         listen_host=args.listen_host,
         listen_port=args.listen_port,
-        public_endpoint=args.public_endpoint,
+        http_listen_host=args.http_listen_host,
+        http_listen_port=args.http_listen_port,
+        public_endpoint=args.public_endpoint or str(rt.get("public_endpoint", "") or ""),
+        public_base_url=args.public_base_url or str(rt.get("public_base_url", "") or ""),
+        apk_path=args.apk_path,
+        enroll_mode=args.enroll_mode,
+        cf_access_client_id=args.cf_access_client_id,
+        cf_access_client_secret=args.cf_access_client_secret,
+        require_cf_service_token=bool(args.require_cf_service_token),
         port_range_start=args.port_range_start,
         port_range_end=args.port_range_end,
         keepalive_interval=args.keepalive_interval,
         keepalive_timeout=args.keepalive_timeout,
-        state_dir=Path(args.state_dir).expanduser(),
+        state_dir=state_dir,
         adb_pubkey_path=args.adb_pubkey,
     )
     server = AdbTunnelServer(cfg)
@@ -92,7 +110,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "list":
-        print(json.dumps(server.status_snapshot(label=args.label), ensure_ascii=False, indent=2))
+        resp = query_control_socket(state_dir, {"cmd": "status", "label": args.label})
+        snap = resp["data"] if (resp and resp.get("ok")) else server.status_snapshot(label=args.label)
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "resolve":
@@ -103,41 +123,50 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "pair":
-        server.store.load_or_create_host_key()
-        ep = args.endpoint.strip() or cfg.public_endpoint or _detect_default_endpoint(cfg.listen_port)
-        token, expires_at = server.pairing.create_token(label=args.label, ttl_seconds=args.ttl)
-        uri = build_pairing_uri(
-            endpoint=ep,
-            host_fingerprint_urlsafe=server.store.host_fingerprint_urlsafe(),
-            token=token,
-            label=args.label,
+        resp = query_control_socket(
+            state_dir,
+            {
+                "cmd": "pair",
+                "label": args.label,
+                "ttl_seconds": args.ttl,
+                "endpoint": args.endpoint,
+                "mode": args.mode,
+            },
         )
+        if resp and resp.get("ok"):
+            bundle = resp["data"]
+        else:
+            server.store.load_or_create_host_key()
+            ep = args.endpoint.strip() or server.default_pairing_endpoint() or _detect_default_endpoint(cfg.listen_port)
+            bundle = server.issue_pairing_bundle(
+                label=args.label,
+                ttl_seconds=args.ttl,
+                endpoint=ep,
+                mode=args.mode,
+            )
+
         if args.svg_out:
             out_path = Path(args.svg_out).expanduser()
-            out_path.write_text(render_qr_svg(uri), encoding="utf-8")
+            out_path.write_text(bundle["qr_svg"], encoding="utf-8")
         if args.as_json:
-            print(
-                json.dumps(
-                    {
-                        "endpoint": ep,
-                        "host_fingerprint": server.store.host_fingerprint_openssh(),
-                        "expires_at": int(expires_at),
-                        "pairing_uri": uri,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            out = {k: v for k, v in bundle.items() if k not in ("qr_svg", "qr_terminal")}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
-            print(render_qr_terminal(uri))
-            print(f"Endpoint: {ep}")
-            print(f"Host Key: {server.store.host_fingerprint_openssh()}")
-            print(f"URI:      {uri}")
+            print(bundle["qr_terminal"])
+            if bundle.get("enroll_url"):
+                print(f"Enroll URL: {bundle['enroll_url']}")
+            print(f"Endpoint:   {bundle['endpoint']}")
+            print(f"Host Key:   {bundle['host_fingerprint']}")
+            print(f"URI:        {bundle['pairing_uri']}")
         return 0
 
     if args.command == "revoke":
         resolved = server.store.resolve_device(args.device_id)
         target_id = resolved.device_id if resolved is not None else args.device_id
+        resp = query_control_socket(state_dir, {"cmd": "revoke", "device_id": target_id})
+        if resp and resp.get("ok"):
+            print(json.dumps(resp["data"]))
+            return 0 if resp["data"].get("revoked") else 1
         rec = server.store.revoke_device(target_id)
         print(json.dumps({"revoked": rec is not None, "device_id": target_id}))
         return 0 if rec is not None else 1

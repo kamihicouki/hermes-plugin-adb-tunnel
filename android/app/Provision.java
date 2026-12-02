@@ -12,18 +12,21 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Manages pairing configuration, Ed25519 key paths, and QR URI provisioning.
+ * Manages pairing configuration, Ed25519 key paths, Wireless Debugging identity, and native binary invocations.
  */
 public final class Provision {
     private static final String TAG = "HermesAdbProvision";
     public static final String CONFIG_FILE = "tunnel_config.json";
     public static final String KEY_FILE = "id_ed25519";
     public static final String ADB_PUBKEY_FILE = "adbkey.pub";
+    public static final String WIRELESS_KEY_FILE = "wireless_identity.pem";
     public static final String BINARY_NAME = "libhermesadbtunnel.so";
 
     public static final class Config {
@@ -57,6 +60,16 @@ public final class Provision {
         }
     }
 
+    public static final class ExecResult {
+        public final boolean ok;
+        public final String output;
+
+        public ExecResult(boolean ok, String output) {
+            this.ok = ok;
+            this.output = output;
+        }
+    }
+
     private Provision() {
     }
 
@@ -72,12 +85,29 @@ public final class Provision {
         return new File(ctx.getFilesDir(), ADB_PUBKEY_FILE);
     }
 
+    public static File wirelessKeyFile(Context ctx) {
+        return new File(ctx.getFilesDir(), WIRELESS_KEY_FILE);
+    }
+
     public static String nativeBinaryPath(Context ctx) {
         return new File(ctx.getApplicationInfo().nativeLibraryDir, BINARY_NAME).getAbsolutePath();
     }
 
+    public static String localAdbdAddrForPackage(Context ctx) {
+        String pkg = ctx.getPackageName();
+        if ("dev.hermes.adbtunnel".equals(pkg)) {
+            return "127.0.0.1:15555";
+        }
+        int port = 15556 + (Math.abs(pkg.hashCode()) % 40);
+        return "127.0.0.1:" + port;
+    }
+
     public static boolean isPaired(Context ctx) {
         return loadConfig(ctx) != null;
+    }
+
+    public static boolean hasWirelessIdentity(Context ctx) {
+        return wirelessKeyFile(ctx).isFile();
     }
 
     public static Config loadConfig(Context ctx) {
@@ -108,26 +138,50 @@ public final class Provision {
         }
     }
 
-    public static PairResult pairWithUri(Context ctx, String uri) {
-        if (uri == null || !uri.trim().startsWith("hermes-adb://pair?")) {
-            return new PairResult(false, "Invalid pairing URI (expected hermes-adb://pair?...)", null);
+    public static String resolveEnrollUrlToPairingUri(String enrollUrl) {
+        HttpURLConnection conn = null;
+        try {
+            String target = enrollUrl.trim();
+            target += target.contains("?") ? "&format=json" : "?format=json";
+            conn = (HttpURLConnection) new URL(target).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("Accept", "application/json");
+            if (conn.getResponseCode() != 200) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            JSONObject obj = new JSONObject(sb.toString());
+            if (!obj.optBoolean("ok", false)) {
+                return null;
+            }
+            String uri = obj.optString("pairing_uri", "").trim();
+            return uri.startsWith("hermes-adb://pair?") ? uri : null;
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed resolving enroll URL", t);
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
-        String trimmed = uri.trim();
+    }
+
+    private static ExecResult runNative(Context ctx, List<String> args) {
         String binPath = nativeBinaryPath(ctx);
         if (!new File(binPath).isFile()) {
-            return new PairResult(false, "Native binary missing: " + binPath, null);
+            return new ExecResult(false, "Native binary missing: " + binPath);
         }
-
         List<String> cmd = new ArrayList<>();
         cmd.add(binPath);
-        cmd.add("-pair");
-        cmd.add(trimmed);
-        cmd.add("-key");
-        cmd.add(keyFile(ctx).getAbsolutePath());
-        cmd.add("-config");
-        cmd.add(configFile(ctx).getAbsolutePath());
-        cmd.add("-adb-pubkey");
-        cmd.add(adbPubkeyFile(ctx).getAbsolutePath());
+        cmd.addAll(args);
 
         StringBuilder out = new StringBuilder();
         try {
@@ -145,18 +199,75 @@ public final class Provision {
                 }
             }
             int code = p.waitFor();
-            if (code != 0) {
-                String msg = out.length() > 0 ? out.toString() : ("Pair failed (exit " + code + ")");
-                return new PairResult(false, msg, null);
-            }
-            Config cfg = loadConfig(ctx);
-            if (cfg == null) {
-                return new PairResult(false, "Pairing succeeded but config file was not readable", null);
-            }
-            return new PairResult(true, "Paired as " + cfg.deviceId + " (port " + cfg.assignedPort + ")", cfg);
+            return new ExecResult(code == 0, out.toString());
         } catch (Throwable t) {
-            Log.e(TAG, "Pairing execution error", t);
-            return new PairResult(false, "Pairing error: " + t.getMessage(), null);
+            Log.e(TAG, "Native exec failed", t);
+            return new ExecResult(false, "Exec error: " + t.getMessage());
         }
+    }
+
+    public static PairResult pairWithUri(Context ctx, String uri) {
+        if (uri == null) {
+            return new PairResult(false, "Empty pairing URI", null);
+        }
+        String trimmed = uri.trim();
+        if (!trimmed.startsWith("hermes-adb://pair?")
+                && !trimmed.startsWith("https://")
+                && !trimmed.startsWith("http://")) {
+            return new PairResult(false, "Invalid pairing URI", null);
+        }
+        List<String> args = new ArrayList<>();
+        args.add("-pair");
+        args.add(trimmed);
+        args.add("-key");
+        args.add(keyFile(ctx).getAbsolutePath());
+        args.add("-config");
+        args.add(configFile(ctx).getAbsolutePath());
+        args.add("-adb-pubkey");
+        args.add(adbPubkeyFile(ctx).getAbsolutePath());
+
+        ExecResult res = runNative(ctx, args);
+        if (!res.ok) {
+            return new PairResult(false, res.output.isEmpty() ? "Pair failed" : res.output, null);
+        }
+        Config cfg = loadConfig(ctx);
+        if (cfg == null) {
+            return new PairResult(false, "Pairing succeeded but config file was not readable", null);
+        }
+        return new PairResult(true, "Paired as " + cfg.deviceId + " (port " + cfg.assignedPort + ")", cfg);
+    }
+
+    public static boolean pingLocalAdbd(Context ctx, String listenAddr) {
+        List<String> args = new ArrayList<>();
+        args.add("-ping-adbd");
+        args.add("-adb-listen");
+        args.add(listenAddr);
+        return runNative(ctx, args).ok;
+    }
+
+    public static ExecResult wirelessPair(Context ctx, String pairAddr, String code) {
+        List<String> args = new ArrayList<>();
+        args.add("-wireless-pair");
+        args.add(pairAddr);
+        args.add("-wireless-code");
+        args.add(code.trim());
+        args.add("-wireless-key");
+        args.add(wirelessKeyFile(ctx).getAbsolutePath());
+        return runNative(ctx, args);
+    }
+
+    public static ExecResult wirelessBootstrap(Context ctx, String connectAddr, String listenAddr) {
+        List<String> args = new ArrayList<>();
+        args.add("-wireless-bootstrap");
+        args.add(connectAddr != null && !connectAddr.isEmpty() ? connectAddr : "auto");
+        args.add("-wireless-key");
+        args.add(wirelessKeyFile(ctx).getAbsolutePath());
+        args.add("-adb-listen");
+        args.add(listenAddr);
+        args.add("-adb-pubkey");
+        args.add(adbPubkeyFile(ctx).getAbsolutePath());
+        args.add("-app-pkg");
+        args.add(ctx.getPackageName());
+        return runNative(ctx, args);
     }
 }

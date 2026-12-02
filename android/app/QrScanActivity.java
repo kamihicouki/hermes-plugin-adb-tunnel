@@ -295,7 +295,7 @@ public class QrScanActivity extends Activity {
             try {
                 Result res = qrReader.decode(bitmap, decodeHints);
                 String text = res != null ? res.getText() : null;
-                if (text != null && text.startsWith("hermes-adb://pair?")) {
+                if (text != null && (text.startsWith("hermes-adb://pair?") || text.contains("/adb-tunnel/enroll/"))) {
                     if (found.compareAndSet(false, true)) {
                         runOnUiThread(() -> {
                             Intent out = new Intent();

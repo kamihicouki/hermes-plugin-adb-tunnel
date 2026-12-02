@@ -42,7 +42,7 @@ fi
 echo "Building ${APP_ID} (${APP_LABEL}) -> ${OUT_APK}"
 
 rm -rf "${BUILD_DIR}"
-mkdir -p "${BUILD_DIR}/gen" "${BUILD_DIR}/classes" "${BUILD_DIR}/dex" \
+mkdir -p "${BUILD_DIR}/classes" "${BUILD_DIR}/dex" \
          "${BUILD_DIR}/libs" "${BUILD_DIR}/apk/lib/arm64-v8a"
 
 echo "[1/6] Building Go arm64 native binary..."
@@ -52,21 +52,8 @@ echo "[1/6] Building Go arm64 native binary..."
     go build -trimpath -ldflags="-s -w" -o "${BUILD_DIR}/apk/lib/arm64-v8a/libhermesadbtunnel.so" .
 )
 
-echo "[2/6] Collecting permissive OSS dependencies (Shizuku 13.1.5 + ZXing Core 3.5.4)..."
+echo "[2/6] Collecting permissive OSS dependency (ZXing Core 3.5.4; zero Shizuku)..."
 GRADLE_CACHE="${GRADLE_CACHE:-${HOME}/.gradle/caches/modules-2/files-2.1}"
-SHIZUKU_LIBS=()
-for mod in aidl api provider shared; do
-  aar="$(find "${GRADLE_CACHE}/dev.rikka.shizuku/${mod}/13.1.5" -name "*.aar" 2>/dev/null | head -n 1 || true)"
-  if [[ -z "${aar}" ]]; then
-    echo "ERROR: Missing Shizuku ${mod} 13.1.5 AAR in ${GRADLE_CACHE}. Set GRADLE_CACHE or fetch via Maven Central." >&2
-    exit 1
-  fi
-  mkdir -p "${BUILD_DIR}/libs/${mod}"
-  unzip -qo "${aar}" classes.jar -d "${BUILD_DIR}/libs/${mod}"
-  mv "${BUILD_DIR}/libs/${mod}/classes.jar" "${BUILD_DIR}/libs/shizuku-${mod}.jar"
-  SHIZUKU_LIBS+=("${BUILD_DIR}/libs/shizuku-${mod}.jar")
-done
-
 ZXING_JAR="$(find "${GRADLE_CACHE}/com.google.zxing/core/3.5.4" -name "core-3.5.4.jar" 2>/dev/null | head -n 1 || true)"
 if [[ -z "${ZXING_JAR}" ]]; then
   echo "ERROR: Missing ZXing core-3.5.4.jar in ${GRADLE_CACHE}." >&2
@@ -75,19 +62,11 @@ fi
 cp "${ZXING_JAR}" "${BUILD_DIR}/libs/zxing-core.jar"
 
 CP="${PLATFORM_JAR}:${BUILD_DIR}/libs/zxing-core.jar"
-for j in "${SHIZUKU_LIBS[@]}"; do
-  CP="${CP}:${j}"
-done
 
-echo "[3/6] Compiling AIDL & Java sources..."
-mkdir -p "${BUILD_DIR}/aidl/dev/hermes/adbtunnel"
-cp "${SCRIPT_DIR}/IShellBridge.aidl" "${BUILD_DIR}/aidl/dev/hermes/adbtunnel/IShellBridge.aidl"
-"${BUILD_TOOLS}/aidl" -I"${BUILD_DIR}/aidl" -o"${BUILD_DIR}/gen" "${BUILD_DIR}/aidl/dev/hermes/adbtunnel/IShellBridge.aidl"
-
+echo "[3/6] Compiling Java sources..."
 javac --release 17 -cp "${CP}" -d "${BUILD_DIR}/classes" \
-  "${BUILD_DIR}/gen/dev/hermes/adbtunnel/IShellBridge.java" \
   "${SCRIPT_DIR}/Provision.java" \
-  "${SCRIPT_DIR}/ShellBridgeUserService.java" \
+  "${SCRIPT_DIR}/WirelessAdbPairingService.java" \
   "${SCRIPT_DIR}/BootReceiver.java" \
   "${SCRIPT_DIR}/RelayService.java" \
   "${SCRIPT_DIR}/QrScanActivity.java" \
@@ -96,14 +75,12 @@ javac --release 17 -cp "${CP}" -d "${BUILD_DIR}/classes" \
 echo "[4/6] Running d8..."
 "${BUILD_TOOLS}/d8" --min-api 26 --lib "${PLATFORM_JAR}" --output "${BUILD_DIR}/dex" \
   $(find "${BUILD_DIR}/classes" -name "*.class") \
-  "${SHIZUKU_LIBS[@]}" \
   "${BUILD_DIR}/libs/zxing-core.jar"
 
 echo "[5/6] Packaging APK with aapt2..."
 MANIFEST_GEN="${BUILD_DIR}/AndroidManifest.xml"
 sed \
   -e "s|package=\"dev.hermes.adbtunnel\"|package=\"${APP_ID}\"|g" \
-  -e "s|android:authorities=\"dev.hermes.adbtunnel.shizuku\"|android:authorities=\"${APP_ID}.shizuku\"|g" \
   -e "s|android:label=\"Hermes ADB Tunnel\"|android:label=\"${APP_LABEL}\"|g" \
   "${SCRIPT_DIR}/AndroidManifest.xml" > "${MANIFEST_GEN}"
 
@@ -120,7 +97,7 @@ cp "${BUILD_DIR}/dex/classes.dex" "${BUILD_DIR}/apk/classes.dex"
 
 "${BUILD_TOOLS}/zipalign" -f 4 "${BUILD_DIR}/unsigned.apk" "${BUILD_DIR}/aligned.apk"
 
-echo "[6/6] Signing APK..."
+echo "[6/6] Signing & verifying APK..."
 KEYSTORE="${KEYSTORE_PATH:-${HOME}/.android/debug.keystore}"
 if [[ ! -f "${KEYSTORE}" ]]; then
   mkdir -p "$(dirname "${KEYSTORE}")"
@@ -134,6 +111,8 @@ mkdir -p "$(dirname "${OUT_APK}")"
   --ks "${KEYSTORE}" --ks-pass pass:android \
   --key-pass pass:android --ks-key-alias androiddebugkey \
   --out "${OUT_APK}" "${BUILD_DIR}/aligned.apk"
+
+"${BUILD_TOOLS}/apksigner" verify "${OUT_APK}"
 
 echo "Built APK: ${OUT_APK}"
 ls -lh "${OUT_APK}"

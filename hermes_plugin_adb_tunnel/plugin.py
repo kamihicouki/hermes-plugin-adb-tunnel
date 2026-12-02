@@ -4,12 +4,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from pathlib import Path
 import socket
 from typing import Any
 
-from .config import TunnelConfig, default_state_dir
-from .pairing import build_pairing_uri, render_qr_terminal
+from .config import TunnelConfig, default_state_dir, load_runtime_metadata
+from .control import query_control_socket
 from .server import AdbTunnelServer
 
 logger = logging.getLogger("hermes_plugin_adb_tunnel")
@@ -35,46 +34,86 @@ def _parse_optional_int(val: Any, default: int) -> int:
 
 
 def _config_from_ctx(ctx: Any) -> TunnelConfig:
+    sdir = default_state_dir()
+    rt = load_runtime_metadata(sdir)
     listen_host = str(ctx.get_config("listen_host", "0.0.0.0") or "0.0.0.0")
     listen_port = _parse_optional_int(ctx.get_config("listen_port", 2222), 2222)
-    public_endpoint = str(ctx.get_config("public_endpoint", "") or "").strip()
+    http_listen_host = str(ctx.get_config("http_listen_host", "127.0.0.1") or "127.0.0.1")
+    http_listen_port = _parse_optional_int(ctx.get_config("http_listen_port", 0), 0)
+    public_endpoint = str(
+        ctx.get_config("public_endpoint", "") or rt.get("public_endpoint", "") or ""
+    ).strip()
+    public_base_url = str(
+        ctx.get_config("public_base_url", "") or rt.get("public_base_url", "") or ""
+    ).strip()
+    apk_path = str(ctx.get_config("apk_path", "") or "").strip()
+    enroll_mode = str(
+        ctx.get_config("enroll_mode", "") or rt.get("enroll_mode", "landing") or "landing"
+    ).strip()
+    cf_access_client_id = str(ctx.get_config("cf_access_client_id", "") or "").strip()
+    cf_access_client_secret = str(ctx.get_config("cf_access_client_secret", "") or "").strip()
+    require_cf_service_token = bool(ctx.get_config("require_cf_service_token", False))
     port_start = _parse_optional_int(ctx.get_config("port_range_start", 15401), 15401)
     port_end = _parse_optional_int(ctx.get_config("port_range_end", 15499), 15499)
-    keepalive_interval = _parse_optional_int(ctx.get_config("keepalive_interval", 55), 55)
+    keepalive_interval = _parse_optional_int(ctx.get_config("keepalive_interval", 45), 45)
     keepalive_timeout = _parse_optional_int(ctx.get_config("keepalive_timeout", 20), 20)
     auto_start = bool(ctx.get_config("auto_start", True))
     adb_pubkey_path = str(ctx.get_config("adb_pubkey_path", "") or "").strip()
     return TunnelConfig(
         listen_host=listen_host,
         listen_port=listen_port,
+        http_listen_host=http_listen_host,
+        http_listen_port=http_listen_port,
         public_endpoint=public_endpoint,
+        public_base_url=public_base_url,
+        apk_path=apk_path,
+        enroll_mode=enroll_mode,
+        cf_access_client_id=cf_access_client_id,
+        cf_access_client_secret=cf_access_client_secret,
+        require_cf_service_token=require_cf_service_token,
         port_range_start=port_start,
         port_range_end=port_end,
         keepalive_interval=keepalive_interval,
         keepalive_timeout=keepalive_timeout,
         auto_start=auto_start,
-        state_dir=default_state_dir(),
+        state_dir=sdir,
         adb_pubkey_path=adb_pubkey_path,
     )
 
 
-def _format_pair_output(server: AdbTunnelServer, *, label: str = "", ttl: int = 300, endpoint: str = "") -> dict[str, Any]:
-    ep = endpoint.strip() or server.config.public_endpoint or _detect_default_endpoint(server.bound_port)
-    token, expires_at = server.pairing.create_token(label=label, ttl_seconds=ttl)
-    uri = build_pairing_uri(
-        endpoint=ep,
-        host_fingerprint_urlsafe=server.store.host_fingerprint_urlsafe(),
-        token=token,
-        label=label,
-    )
-    return {
-        "endpoint": ep,
-        "host_fingerprint": server.store.host_fingerprint_openssh(),
-        "expires_at": int(expires_at),
-        "ttl_seconds": ttl,
-        "pairing_uri": uri,
-        "qr_terminal": render_qr_terminal(uri),
-    }
+def _live_or_local_status(server: AdbTunnelServer, *, label: str = "") -> dict[str, Any]:
+    if server.is_running:
+        return server.status_snapshot(label=label)
+    resp = query_control_socket(server.config.state_dir, {"cmd": "status", "label": label})
+    if resp and resp.get("ok"):
+        return resp["data"]
+    return server.status_snapshot(label=label)
+
+
+def _format_pair_output(
+    server: AdbTunnelServer,
+    *,
+    label: str = "",
+    ttl: int = 600,
+    endpoint: str = "",
+    mode: str = "",
+) -> dict[str, Any]:
+    if not server.is_running:
+        resp = query_control_socket(
+            server.config.state_dir,
+            {
+                "cmd": "pair",
+                "label": label,
+                "ttl_seconds": ttl,
+                "endpoint": endpoint,
+                "mode": mode,
+            },
+        )
+        if resp and resp.get("ok"):
+            return resp["data"]
+
+    ep = endpoint.strip() or server.default_pairing_endpoint() or _detect_default_endpoint(server.bound_port)
+    return server.issue_pairing_bundle(label=label, ttl_seconds=ttl, endpoint=ep, mode=mode)
 
 
 def register(ctx: Any) -> None:
@@ -129,15 +168,18 @@ def register(ctx: Any) -> None:
     def tool_status(args: dict[str, Any], **_kw: Any) -> str:
         _ensure_started()
         label = str(args.get("label", "") or "")
-        return json.dumps(server.status_snapshot(label=label), ensure_ascii=False, indent=2)
+        return json.dumps(_live_or_local_status(server, label=label), ensure_ascii=False, indent=2)
 
     def tool_pair(args: dict[str, Any], **_kw: Any) -> str:
         _ensure_started()
         label = str(args.get("label", "") or "")
-        ttl = int(args.get("ttl_seconds", 300) or 300)
+        ttl = int(args.get("ttl_seconds", 600) or 600)
         endpoint = str(args.get("endpoint", "") or "")
-        data = _format_pair_output(server, label=label, ttl=ttl, endpoint=endpoint)
-        return json.dumps(data, ensure_ascii=False, indent=2)
+        mode = str(args.get("mode", "") or "")
+        data = _format_pair_output(server, label=label, ttl=ttl, endpoint=endpoint, mode=mode)
+        # Keep tool output compact (omit large qr_svg string from LLM tool JSON).
+        compact = {k: v for k, v in data.items() if k != "qr_svg"}
+        return json.dumps(compact, ensure_ascii=False, indent=2)
 
     def tool_revoke(args: dict[str, Any], **_kw: Any) -> str:
         target = str(args.get("device_id", "") or "").strip()
@@ -145,6 +187,10 @@ def register(ctx: Any) -> None:
             return json.dumps({"revoked": False, "error": "device_id is required"})
         resolved = server.store.resolve_device(target)
         device_id = resolved.device_id if resolved is not None else target
+        if not server.is_running:
+            resp = query_control_socket(server.config.state_dir, {"cmd": "revoke", "device_id": device_id})
+            if resp and resp.get("ok"):
+                return json.dumps(resp["data"])
         rec = server.store.revoke_device(device_id)
         for sess in list(server._sessions):
             if sess.device is not None and sess.device.device_id == device_id:
@@ -178,13 +224,14 @@ def register(ctx: Any) -> None:
         toolset="adb_tunnel",
         schema={
             "name": "adb_tunnel_pair",
-            "description": "Generate a single-use QR pairing URI and terminal QR code for a new Android device.",
+            "description": "Generate a single-use 1-QR onboarding URL (APK install + pairing) and QR code for a new Android device.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": "Optional friendly device label."},
-                    "ttl_seconds": {"type": "integer", "description": "Token validity in seconds (default 300)."},
-                    "endpoint": {"type": "string", "description": "Optional host:port override."},
+                    "ttl_seconds": {"type": "integer", "description": "Token validity in seconds (default 600)."},
+                    "endpoint": {"type": "string", "description": "Optional endpoint override (e.g. wss://.../adb-tunnel/ws)."},
+                    "mode": {"type": "string", "description": "Onboarding mode: 'landing' (default) or 'dynamic'."},
                 },
             },
         },
@@ -199,7 +246,7 @@ def register(ctx: Any) -> None:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "device_id": {"type": "string", "description": "Device ID returned by adb_tunnel_status."},
+                    "device_id": {"type": "string", "description": "Device ID or label returned by adb_tunnel_status."},
                 },
                 "required": ["device_id"],
             },
@@ -211,20 +258,28 @@ def register(ctx: Any) -> None:
     def slash_handler(raw_args: str) -> str:
         parts = raw_args.strip().split()
         sub = parts[0].lower() if parts else "status"
-        if sub == "pair":
-            label = parts[1] if len(parts) > 1 else ""
-            res = _format_pair_output(server, label=label)
-            return f"Endpoint: {res['endpoint']}\nURI: {res['pairing_uri']}\n\n{res['qr_terminal']}"
+        if sub in ("pair", "enroll"):
+            label = parts[1] if len(parts) > 1 and parts[1].lower() not in ("landing", "dynamic") else ""
+            mode = "dynamic" if any(p.lower() == "dynamic" for p in parts[1:]) else ""
+            res = _format_pair_output(server, label=label, mode=mode)
+            lines = []
+            if res.get("enroll_url"):
+                lines.append(f"1-QR Enroll URL: {res['enroll_url']}")
+            lines.append(f"Endpoint: {res['endpoint']}")
+            lines.append(f"Pairing URI: {res['pairing_uri']}")
+            lines.append("")
+            lines.append(res["qr_terminal"])
+            return "\n".join(lines)
         if sub == "resolve" and len(parts) > 1:
             rec = server.store.resolve_device(parts[1])
             return f"127.0.0.1:{rec.assigned_port}" if rec is not None else f"Device not found: {parts[1]}"
         label = parts[1] if len(parts) > 1 else ""
-        return json.dumps(server.status_snapshot(label=label), ensure_ascii=False, indent=2)
+        return json.dumps(_live_or_local_status(server, label=label), ensure_ascii=False, indent=2)
 
     ctx.register_command(
         "adb_tunnel",
         slash_handler,
-        description="Manage Reverse SSH ADB tunnels (status [label] | pair [label] | resolve <label>).",
+        description="Manage Reverse SSH ADB tunnels (status [label] | pair [label] [dynamic] | resolve <label>).",
     )
     ctx.register_command(
         "adb-tunnel",
@@ -237,10 +292,11 @@ def register(ctx: Any) -> None:
         sub = parser.add_subparsers(dest="adb_tunnel_cmd")
         p_st = sub.add_parser("status", help="Show tunnel status and paired devices")
         p_st.add_argument("--label", default="")
-        p_pair = sub.add_parser("pair", help="Issue a one-time QR pairing token")
+        p_pair = sub.add_parser("pair", help="Issue a one-time 1-QR onboarding URL & pairing token")
         p_pair.add_argument("--label", default="")
         p_pair.add_argument("--endpoint", default="")
-        p_pair.add_argument("--ttl", type=int, default=300)
+        p_pair.add_argument("--mode", choices=["landing", "dynamic"], default="")
+        p_pair.add_argument("--ttl", type=int, default=600)
         p_res = sub.add_parser("resolve", help="Resolve device label or ID to 127.0.0.1:<port>")
         p_res.add_argument("target")
         p_rev = sub.add_parser("revoke", help="Revoke a paired device")
@@ -252,13 +308,16 @@ def register(ctx: Any) -> None:
             res = _format_pair_output(
                 server,
                 label=getattr(args, "label", ""),
-                ttl=getattr(args, "ttl", 300),
+                ttl=getattr(args, "ttl", 600),
                 endpoint=getattr(args, "endpoint", ""),
+                mode=getattr(args, "mode", ""),
             )
             print(res["qr_terminal"])
-            print(f"Endpoint: {res['endpoint']}")
-            print(f"Host Key: {res['host_fingerprint']}")
-            print(f"URI:      {res['pairing_uri']}")
+            if res.get("enroll_url"):
+                print(f"Enroll URL: {res['enroll_url']}")
+            print(f"Endpoint:   {res['endpoint']}")
+            print(f"Host Key:   {res['host_fingerprint']}")
+            print(f"URI:        {res['pairing_uri']}")
         elif cmd == "resolve":
             rec = server.store.resolve_device(args.target)
             if rec is None:
@@ -267,10 +326,14 @@ def register(ctx: Any) -> None:
         elif cmd == "revoke":
             resolved = server.store.resolve_device(args.device_id)
             target_id = resolved.device_id if resolved is not None else args.device_id
-            ok = server.store.revoke_device(target_id) is not None
-            print(json.dumps({"revoked": ok, "device_id": target_id}))
+            resp = query_control_socket(server.config.state_dir, {"cmd": "revoke", "device_id": target_id})
+            if resp and resp.get("ok"):
+                print(json.dumps(resp["data"]))
+            else:
+                ok = server.store.revoke_device(target_id) is not None
+                print(json.dumps({"revoked": ok, "device_id": target_id}))
         else:
-            print(json.dumps(server.status_snapshot(label=getattr(args, "label", "")), ensure_ascii=False, indent=2))
+            print(json.dumps(_live_or_local_status(server, label=getattr(args, "label", "")), ensure_ascii=False, indent=2))
 
     ctx.register_cli_command(
         "adb-tunnel",

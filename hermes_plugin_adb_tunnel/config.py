@@ -1,4 +1,4 @@
-"""Persistent state, host key, and device registry management (0600 permissions)."""
+"""Persistent state, host key, runtime metadata, and device registry management (0600 permissions)."""
 from __future__ import annotations
 
 import base64
@@ -86,18 +86,74 @@ def ssh_pubkey_openssh_fingerprint(wire_blob: bytes) -> str:
     return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
 
 
+def normalize_public_base_url(url: str) -> str:
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.endswith("/adb-tunnel"):
+        cleaned = cleaned[: -len("/adb-tunnel")]
+    return cleaned
+
+
+def derive_ws_endpoint_from_base_url(base_url: str) -> str:
+    norm = normalize_public_base_url(base_url)
+    if not norm:
+        return ""
+    if norm.startswith("https://"):
+        return "wss://" + norm[len("https://") :] + "/adb-tunnel/ws"
+    if norm.startswith("http://"):
+        return "ws://" + norm[len("http://") :] + "/adb-tunnel/ws"
+    return ""
+
+
 @dataclass
 class TunnelConfig:
     listen_host: str = "0.0.0.0"
     listen_port: int = 2222
+    http_listen_host: str = "127.0.0.1"
+    http_listen_port: int = 0
     public_endpoint: str = ""
+    public_base_url: str = ""
+    apk_path: str = ""
+    enroll_mode: str = "landing"
+    cf_access_client_id: str = ""
+    cf_access_client_secret: str = ""
+    require_cf_service_token: bool = False
     port_range_start: int = 15401
     port_range_end: int = 15499
-    keepalive_interval: int = 55
+    keepalive_interval: int = 45
     keepalive_timeout: int = 20
     auto_start: bool = True
     state_dir: Path = field(default_factory=default_state_dir)
     adb_pubkey_path: str = ""
+
+    def resolved_public_base_url(self) -> str:
+        return normalize_public_base_url(self.public_base_url)
+
+    def resolved_public_endpoint(self, fallback_port: int | None = None) -> str:
+        if self.public_endpoint.strip():
+            return self.public_endpoint.strip()
+        ws_ep = derive_ws_endpoint_from_base_url(self.public_base_url)
+        if ws_ep:
+            return ws_ep
+        if fallback_port is not None and fallback_port > 0:
+            return f"127.0.0.1:{fallback_port}"
+        return ""
+
+    def resolved_apk_path(self) -> Path | None:
+        if self.apk_path.strip():
+            custom = Path(self.apk_path).expanduser()
+            if custom.is_file():
+                return custom
+        default_apk = self.state_dir / "app.apk"
+        if default_apk.is_file():
+            return default_apk
+        repo_build = Path(__file__).resolve().parent.parent / "android" / "app" / "build"
+        if repo_build.is_dir():
+            apks = sorted(repo_build.glob("*-hermes-adb-tunnel.apk"))
+            if apks:
+                return apks[0]
+        return None
 
     def resolved_adb_pubkey(self) -> str:
         candidate = (
@@ -112,6 +168,22 @@ class TunnelConfig:
         except OSError:
             return ""
         return text.splitlines()[0].strip() if text else ""
+
+
+def save_runtime_metadata(state_dir: Path, data: dict[str, Any]) -> None:
+    path = state_dir / "runtime.json"
+    _atomic_write_private(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def load_runtime_metadata(state_dir: Path) -> dict[str, Any]:
+    path = state_dir / "runtime.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
 
 
 @dataclass
