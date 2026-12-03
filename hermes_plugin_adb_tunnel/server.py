@@ -6,6 +6,7 @@ from dataclasses import asdict
 import json
 import logging
 import os
+import shutil
 import socket
 import struct
 import time
@@ -855,6 +856,7 @@ class AdbTunnelServer:
         self._http_server: asyncio.AbstractServer | None = None
         self._control_server: asyncio.AbstractServer | None = None
         self._alert_task: asyncio.Task[None] | None = None
+        self._adb_refresh_tasks: dict[str, asyncio.Task[None]] = {}
         self._slots: dict[str, PersistentDeviceSlot] = {}
         self._sessions: set[SshTunnelSession] = set()
         self._bound_port: int = config.listen_port
@@ -1149,6 +1151,9 @@ class AdbTunnelServer:
         if self._alert_task is not None:
             self._alert_task.cancel()
             self._alert_task = None
+        for task in list(self._adb_refresh_tasks.values()):
+            task.cancel()
+        self._adb_refresh_tasks.clear()
         if self._control_server is not None:
             self._control_server.close()
             await self._control_server.wait_closed()
@@ -1186,6 +1191,40 @@ class AdbTunnelServer:
             slot.device = device
         return slot
 
+    def _schedule_adb_refresh(self, device_id: str, port: int) -> None:
+        if os.environ.get("HERMES_ADB_AUTO_REFRESH", "1") == "0":
+            return
+        adb_bin = shutil.which("adb")
+        if not adb_bin:
+            return
+        prev = self._adb_refresh_tasks.pop(device_id, None)
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        async def _refresh() -> None:
+            target = f"127.0.0.1:{port}"
+            try:
+                await asyncio.sleep(0.6)
+                for args, timeout in (([adb_bin, "disconnect", target], 3.0), ([adb_bin, "connect", target], 5.0)):
+                    proc = await asyncio.create_subprocess_exec(
+                        *args,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.debug("Auto ADB transport refresh failed for %s", target, exc_info=True)
+            finally:
+                if self._adb_refresh_tasks.get(device_id) is asyncio.current_task():
+                    self._adb_refresh_tasks.pop(device_id, None)
+
+        self._adb_refresh_tasks[device_id] = asyncio.get_running_loop().create_task(_refresh())
+
     async def attach_session(self, device: DeviceRecord, session: SshTunnelSession) -> None:
         slot = await self._ensure_slot(device)
         now = time.time()
@@ -1204,6 +1243,7 @@ class AdbTunnelServer:
             session.peer,
             device.assigned_port,
         )
+        self._schedule_adb_refresh(device.device_id, device.assigned_port)
 
     def detach_session(self, device_id: str, session: SshTunnelSession) -> None:
         slot = self._slots.get(device_id)
