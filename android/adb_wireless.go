@@ -24,6 +24,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -464,6 +466,132 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func parsePortFromAddr(addr string) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func probeLoopbackAdbTlsPort(connectAddr string, ident *wirelessIdentity) bool {
+	rawConn, err := net.DialTimeout("tcp4", connectAddr, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+
+	if err := writeADBPacket(rawConn, adbPacket{
+		cmd:  cmdCNXN,
+		arg0: adbVersion,
+		arg1: adbMaxInboundPacket,
+		data: []byte("host::features=shell_v2,cmd\x00"),
+	}); err != nil {
+		return false
+	}
+	pkt, err := readADBPacket(rawConn, true)
+	if err != nil || pkt.cmd != cmdSTLS {
+		return false
+	}
+	if err := writeADBPacket(rawConn, adbPacket{
+		cmd:  cmdSTLS,
+		arg0: adbStlsVersion,
+		arg1: 0,
+	}); err != nil {
+		return false
+	}
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &ident.tlsCert, nil
+		},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		return false
+	}
+	pkt, err = readADBPacket(tlsConn, true)
+	return err == nil && pkt.cmd == cmdCNXN
+}
+
+// scanLocalWirelessAdbPort finds this device's active Wireless Debugging TLS port
+// on 127.0.0.1 when mDNS (_adb-tls-connect._tcp) and service.adb.tls.port are unavailable.
+func scanLocalWirelessAdbPort(ident *wirelessIdentity, minPort, maxPort, skipPort int) (string, error) {
+	if minPort < 1 {
+		minPort = 1
+	}
+	if maxPort > 65535 {
+		maxPort = 65535
+	}
+	if minPort > maxPort {
+		return "", errors.New("invalid loopback scan port range")
+	}
+
+	var found atomic.Bool
+	var foundAddr string
+	var mu sync.Mutex
+
+	ports := make(chan int, 256)
+	workers := 96
+	if span := maxPort - minPort + 1; span < workers {
+		workers = span
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for port := range ports {
+				if found.Load() {
+					return
+				}
+				if port == skipPort {
+					continue
+				}
+				addr := fmt.Sprintf("127.0.0.1:%d", port)
+				c, err := net.DialTimeout("tcp4", addr, 60*time.Millisecond)
+				if err != nil {
+					continue
+				}
+				_ = c.Close()
+				if found.Load() {
+					return
+				}
+				if probeLoopbackAdbTlsPort(addr, ident) {
+					mu.Lock()
+					if !found.Load() {
+						foundAddr = addr
+						found.Store(true)
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}()
+	}
+
+	for port := minPort; port <= maxPort; port++ {
+		if found.Load() {
+			break
+		}
+		ports <- port
+	}
+	close(ports)
+	wg.Wait()
+
+	if found.Load() && foundAddr != "" {
+		return foundAddr, nil
+	}
+	return "", fmt.Errorf("active Wireless Debugging port not found on 127.0.0.1:%d-%d", minPort, maxPort)
+}
+
 // runWirelessBootstrap connects to Android's local adbd over TLS 1.3 (A_STLS),
 // grants self-healing permissions, and launches our detached UID 2000 -local-adbd daemon.
 func runWirelessBootstrap(
@@ -473,10 +601,6 @@ func runWirelessBootstrap(
 	hostAdbPubkeyPath string,
 	appPkg string,
 ) error {
-	resolvedAddr, err := resolveWirelessConnectAddr(connectAddr)
-	if err != nil {
-		return err
-	}
 	ident, err := loadOrCreateWirelessIdentity(identityPath)
 	if err != nil {
 		return err
@@ -524,9 +648,42 @@ func runWirelessBootstrap(
 		shellSingleQuote(tmpBin), shellSingleQuote(localListenAddr), shellSingleQuote(tmpPub), shellSingleQuote(tmpLog))
 	script.WriteString("sleep 1; fi; echo HERMES_BOOTSTRAP_DONE")
 
-	out, err := runAdbShellCommandOverTLS(resolvedAddr, ident, script.String())
-	if err != nil {
-		return err
+	var out string
+	var usedAddr string
+	var lastErr error
+
+	// 1. Try explicit address (from NSD, saved port, or manual input) or getprop first.
+	if resolved, rerr := resolveWirelessConnectAddr(connectAddr); rerr == nil {
+		if shellOut, serr := runAdbShellCommandOverTLS(resolved, ident, script.String()); serr == nil {
+			out = shellOut
+			usedAddr = resolved
+		} else {
+			lastErr = serr
+		}
+	} else {
+		lastErr = rerr
+	}
+
+	// 2. Fallback: fast concurrent loopback scan (works after reboot on mDNS-silent devices).
+	if usedAddr == "" {
+		skipPort := parsePortFromAddr(localListenAddr)
+		scannedAddr, serr := scanLocalWirelessAdbPort(ident, 30000, 65535, skipPort)
+		if serr != nil {
+			if lastErr != nil {
+				return fmt.Errorf("%v; loopback scan fallback failed: %w", lastErr, serr)
+			}
+			return serr
+		}
+		shellOut, serr := runAdbShellCommandOverTLS(scannedAddr, ident, script.String())
+		if serr != nil {
+			return serr
+		}
+		out = shellOut
+		usedAddr = scannedAddr
+	}
+
+	if p := parsePortFromAddr(usedAddr); p > 0 {
+		fmt.Printf("WIRELESS_BOOTSTRAP_PORT=%d\n", p)
 	}
 	for i := 0; i < 15; i++ {
 		if pingLocalADBD(localListenAddr) {

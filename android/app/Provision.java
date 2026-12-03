@@ -407,9 +407,23 @@ public final class Provision {
         args.add("-app-pkg");
         args.add(ctx.getPackageName());
         ExecResult result = runNative(ctx, args);
-        if (result.ok && connectPort > 0) {
-            ctx.getSharedPreferences(WIRELESS_PREFS, Context.MODE_PRIVATE)
-                    .edit().putInt(CONNECT_PORT, connectPort).apply();
+        if (result.ok) {
+            int resolvedPort = connectPort;
+            if (resolvedPort <= 0 && result.output != null) {
+                for (String line : result.output.split("\n")) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("WIRELESS_BOOTSTRAP_PORT=")) {
+                        try {
+                            resolvedPort = Integer.parseInt(trimmed.substring("WIRELESS_BOOTSTRAP_PORT=".length()).trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+            if (resolvedPort > 0) {
+                ctx.getSharedPreferences(WIRELESS_PREFS, Context.MODE_PRIVATE)
+                        .edit().putInt(CONNECT_PORT, resolvedPort).apply();
+            }
         }
         return result;
     }
