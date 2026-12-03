@@ -23,6 +23,8 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,6 +39,8 @@ public class RelayService extends Service {
     private static final String TAG = "HermesAdbRelay";
     private static final String CHANNEL_ID = "hermes_adb_tunnel";
     private static final int NOTIFICATION_ID = 15401;
+    private static final long LOCAL_ADBD_CHECK_INTERVAL_MS = 30_000L;
+    private static final long LOCAL_ADBD_MAX_BACKOFF_MS = 300_000L;
 
     public static final String ACTION_START = "dev.hermes.adbtunnel.ACTION_START";
     public static final String ACTION_STOP = "dev.hermes.adbtunnel.ACTION_STOP";
@@ -47,9 +51,12 @@ public class RelayService extends Service {
     private static volatile boolean running = false;
 
     private final AtomicBoolean networkReady = new AtomicBoolean(false);
+    private final AtomicBoolean bootstrapInProgress = new AtomicBoolean(false);
     private final Object networkLock = new Object();
+    private final Object watchdogLock = new Object();
     private volatile Process tunnelProc;
     private Thread supervisorThread;
+    private Thread localAdbdWatchdogThread;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private String localAdbdAddr = "127.0.0.1:15555";
@@ -124,6 +131,7 @@ public class RelayService extends Service {
                 synchronized (networkLock) {
                     networkLock.notifyAll();
                 }
+                wakeLocalAdbdWatchdog();
                 Log.i(TAG, "Network available");
             }
 
@@ -176,47 +184,139 @@ public class RelayService extends Service {
         return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
     }
 
+    private boolean isLocalAdbdReachable() {
+        String addr = localAdbdAddr;
+        if (addr == null) {
+            return false;
+        }
+        int sep = addr.lastIndexOf(':');
+        if (sep <= 0 || sep >= addr.length() - 1) {
+            return false;
+        }
+        String host = addr.substring(0, sep);
+        int port;
+        try {
+            port = Integer.parseInt(addr.substring(sep + 1));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress(host, port), 500);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void wakeLocalAdbdWatchdog() {
+        synchronized (watchdogLock) {
+            watchdogLock.notifyAll();
+        }
+    }
+
+    private void notifyStatusChanged() {
+        Intent b = new Intent(ACTION_STATUS_CHANGED);
+        b.setPackage(getPackageName());
+        b.putExtra(EXTRA_STATUS, currentStatus);
+        sendBroadcast(b);
+    }
+
     /**
      * Ensures UID 2000 local ADBD is running without Shizuku.
      * If WRITE_SECURE_SETTINGS was granted during initial bootstrap and Wi-Fi is active,
-     * automatically enables adb_wifi_enabled after reboot and launches -local-adbd via A_STLS.
+     * automatically enables adb_wifi_enabled after reboot or daemon stop and launches -local-adbd via A_STLS.
      */
-    private void ensureLocalAdbd() {
-        if (Provision.pingLocalAdbd(this, localAdbdAddr)) {
-            return;
+    private boolean ensureLocalAdbd() {
+        if (isLocalAdbdReachable()) {
+            return true;
         }
-        if (!Provision.hasWirelessIdentity(this)) {
-            Log.i(TAG, "Local ADBD not running and wireless identity not paired yet");
-            return;
+        if (!bootstrapInProgress.compareAndSet(false, true)) {
+            return isLocalAdbdReachable();
         }
         try {
-            if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED
-                    && isWifiConnected()) {
-                int enabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
-                if (enabled == 0) {
-                    Log.i(TAG, "Enabling adb_wifi_enabled via WRITE_SECURE_SETTINGS for reboot auto-recovery");
-                    Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
-                    sleepQuietly(1500);
-                }
+            if (Provision.pingLocalAdbd(this, localAdbdAddr)) {
+                return true;
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "adb_wifi_enabled auto-enable skipped", t);
-        }
+            if (!Provision.hasWirelessIdentity(this)) {
+                Log.i(TAG, "Local ADBD not running and wireless identity not paired yet");
+                return false;
+            }
+            try {
+                if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED
+                        && isWifiConnected()) {
+                    int enabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
+                    if (enabled == 0) {
+                        Log.i(TAG, "Enabling adb_wifi_enabled via WRITE_SECURE_SETTINGS for auto-recovery");
+                        Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
+                        sleepQuietly(1500);
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "adb_wifi_enabled auto-enable skipped", t);
+            }
 
-        Provision.ExecResult res = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
-        if (res.ok) {
-            Log.i(TAG, "Local UID 2000 ADBD bootstrapped at " + localAdbdAddr);
-        } else {
-            Log.w(TAG, "Local ADBD auto-bootstrap pending: " + res.output);
+            Provision.ExecResult res = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
+            if (res.ok) {
+                Log.i(TAG, "Local UID 2000 ADBD bootstrapped at " + localAdbdAddr);
+                notifyStatusChanged();
+                return true;
+            } else {
+                Log.w(TAG, "Local ADBD auto-bootstrap pending: " + res.output);
+                return false;
+            }
+        } finally {
+            bootstrapInProgress.set(false);
         }
     }
 
     private synchronized void startSupervisor() {
-        if (supervisorThread != null && supervisorThread.isAlive()) {
-            return;
+        if (supervisorThread == null || !supervisorThread.isAlive()) {
+            supervisorThread = new Thread(this::superviseLoop, "HermesTunnelSupervisor");
+            supervisorThread.start();
         }
-        supervisorThread = new Thread(this::superviseLoop, "HermesTunnelSupervisor");
-        supervisorThread.start();
+        if (localAdbdWatchdogThread == null || !localAdbdWatchdogThread.isAlive()) {
+            localAdbdWatchdogThread = new Thread(this::localAdbdWatchdogLoop, "HermesLocalAdbdWatchdog");
+            localAdbdWatchdogThread.start();
+        }
+    }
+
+    private void localAdbdWatchdogLoop() {
+        long waitMs = LOCAL_ADBD_CHECK_INTERVAL_MS;
+        boolean lastKnownUp = isLocalAdbdReachable();
+        while (running) {
+            synchronized (watchdogLock) {
+                try {
+                    watchdogLock.wait(waitMs);
+                } catch (InterruptedException ignored) {
+                    if (!running) {
+                        break;
+                    }
+                }
+            }
+            if (!running) {
+                break;
+            }
+            if (isLocalAdbdReachable()) {
+                if (!lastKnownUp) {
+                    lastKnownUp = true;
+                    Log.i(TAG, "Local ADBD watchdog detected running daemon at " + localAdbdAddr);
+                    notifyStatusChanged();
+                }
+                waitMs = LOCAL_ADBD_CHECK_INTERVAL_MS;
+                continue;
+            }
+            if (lastKnownUp) {
+                lastKnownUp = false;
+                Log.w(TAG, "Local ADBD watchdog detected stopped daemon at " + localAdbdAddr + "; attempting recovery");
+                notifyStatusChanged();
+            }
+            if (ensureLocalAdbd()) {
+                lastKnownUp = true;
+                waitMs = LOCAL_ADBD_CHECK_INTERVAL_MS;
+            } else {
+                waitMs = Math.min(waitMs * 2L, LOCAL_ADBD_MAX_BACKOFF_MS);
+            }
+        }
     }
 
     private void superviseLoop() {
@@ -296,10 +396,15 @@ public class RelayService extends Service {
         synchronized (networkLock) {
             networkLock.notifyAll();
         }
+        wakeLocalAdbdWatchdog();
         stopTunnelProcess();
         if (supervisorThread != null) {
             supervisorThread.interrupt();
             supervisorThread = null;
+        }
+        if (localAdbdWatchdogThread != null) {
+            localAdbdWatchdogThread.interrupt();
+            localAdbdWatchdogThread = null;
         }
         updateStatus("Stopped");
     }
@@ -310,10 +415,7 @@ public class RelayService extends Service {
         if (nm != null && running) {
             nm.notify(NOTIFICATION_ID, buildNotification(status));
         }
-        Intent b = new Intent(ACTION_STATUS_CHANGED);
-        b.setPackage(getPackageName());
-        b.putExtra(EXTRA_STATUS, status);
-        sendBroadcast(b);
+        notifyStatusChanged();
     }
 
     private void createNotificationChannel() {
