@@ -210,6 +210,15 @@ func (s *adbStream) signalOkay() {
 }
 
 func parseServiceSpec(service string) (kind string, usePTY bool, rawPTY bool, cmdStr string, ok bool) {
+	if service == "sync:" {
+		return "sync", false, false, "", true
+	}
+	if strings.HasPrefix(service, "tcp:") ||
+		strings.HasPrefix(service, "localabstract:") ||
+		strings.HasPrefix(service, "localfilesystem:") ||
+		strings.HasPrefix(service, "localreserved:") {
+		return "forward", false, false, service, true
+	}
 	if strings.HasPrefix(service, "shell,v2") {
 		meta, rest, hasColon := strings.Cut(service, ":")
 		if !hasColon {
@@ -421,13 +430,29 @@ func serveADBConn(conn net.Conn, allowedKey *rsa.PublicKey, runner commandRunner
 				_ = enqueue(adbPacket{cmd: cmdCLSE, arg0: 0, arg1: remoteID})
 				continue
 			}
+
+			var proc runningCmd
+			var fwdConn net.Conn
 			ctx, cancel := context.WithCancel(context.Background())
-			proc, err := runner(ctx, cmdStr, usePTY, rawPTY)
-			if err != nil {
-				cancel()
-				_ = enqueue(adbPacket{cmd: cmdCLSE, arg0: 0, arg1: remoteID})
-				continue
+
+			switch kind {
+			case "sync":
+			case "forward":
+				fwdConn, err = dialLocalForwardTarget(cmdStr)
+				if err != nil {
+					cancel()
+					_ = enqueue(adbPacket{cmd: cmdCLSE, arg0: 0, arg1: remoteID})
+					continue
+				}
+			default:
+				proc, err = runner(ctx, cmdStr, usePTY, rawPTY)
+				if err != nil {
+					cancel()
+					_ = enqueue(adbPacket{cmd: cmdCLSE, arg0: 0, arg1: remoteID})
+					continue
+				}
 			}
+
 			localID := nextLocalID.Add(1)
 			if localID == 0 {
 				localID = nextLocalID.Add(1)
@@ -437,7 +462,7 @@ func serveADBConn(conn net.Conn, allowedKey *rsa.PublicKey, runner commandRunner
 				remoteID: remoteID,
 				okayCh:   make(chan struct{}, 1),
 				closedCh: make(chan struct{}),
-				inCh:     make(chan streamInput, 32),
+				inCh:     make(chan streamInput, 128),
 				cancel:   cancel,
 			}
 			streamsMu.Lock()
@@ -445,12 +470,24 @@ func serveADBConn(conn net.Conn, allowedKey *rsa.PublicKey, runner commandRunner
 			streamsMu.Unlock()
 
 			if !enqueue(adbPacket{cmd: cmdOKAY, arg0: localID, arg1: remoteID}) {
-				proc.Kill()
-				_, _ = proc.Wait()
+				if proc != nil {
+					proc.Kill()
+					_, _ = proc.Wait()
+				}
+				if fwdConn != nil {
+					_ = fwdConn.Close()
+				}
 				removeStream(s)
 				continue
 			}
-			go runStreamSession(ctx, s, kind, maxWrite, proc, sendStreamWRTE, sendStreamCLSE, connDone)
+			switch kind {
+			case "sync":
+				go runSyncSession(s, maxWrite, sendStreamWRTE, sendStreamCLSE, connDone)
+			case "forward":
+				go runSocketBridgeSession(s, fwdConn, maxWrite, sendStreamWRTE, sendStreamCLSE, connDone)
+			default:
+				go runStreamSession(ctx, s, kind, maxWrite, proc, sendStreamWRTE, sendStreamCLSE, connDone)
+			}
 
 		case cmdOKAY:
 			localID := pkt.arg1

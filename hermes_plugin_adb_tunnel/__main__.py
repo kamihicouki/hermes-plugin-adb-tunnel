@@ -12,7 +12,12 @@ import signal
 import time
 
 from .config import TunnelConfig, default_state_dir, load_runtime_metadata
-from .control import audit_device_readiness, install_apk_over_adb_shell, query_control_socket
+from .control import (
+    audit_device_readiness,
+    install_apk_over_adb_shell,
+    query_control_socket,
+    refresh_local_adbd_daemon,
+)
 from .plugin import _detect_default_endpoint
 from .server import AdbTunnelServer
 
@@ -218,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             port = int(dev["assigned_port"])
             pre = audit_device_readiness(port, apply_fixes=False)
             if pre.get("apk_sha256") == expected_sha:
+                refresh_local_adbd_daemon(port)
                 audit = audit_device_readiness(port, apply_fixes=True)
                 ok = bool(audit.get("ready_for_unattended"))
                 if not ok:
@@ -239,6 +245,8 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(5.0)
                 audit = audit_device_readiness(port, apply_fixes=True)
                 if audit.get("apk_sha256") == expected_sha:
+                    refresh_local_adbd_daemon(port)
+                    audit = audit_device_readiness(port, apply_fixes=False)
                     break
             ok = (audit.get("apk_sha256") == expected_sha) and bool(audit.get("ready_for_unattended"))
             if not ok:

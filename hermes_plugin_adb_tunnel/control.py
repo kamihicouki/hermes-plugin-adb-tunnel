@@ -364,3 +364,47 @@ def install_apk_over_adb_shell(port: int, apk_path: Path, timeout_s: float = 60.
     out = (proc.stdout or proc.stderr).strip()
     ok = proc.returncode == 0 and "Success" in out
     return {"adb_target": target, "ok": ok, "output": out[:200]}
+
+
+def refresh_local_adbd_daemon(port: int, timeout_s: float = 20.0) -> bool:
+    """Updates /data/local/tmp/hermes-adbd-* from the installed APK's native lib if changed."""
+    target = f"127.0.0.1:{port}"
+    script = (
+        "PKG=$(pm list packages | grep -E 'hermes\\.adbtunnel$' | head -n 1 | cut -d: -f2); "
+        "[ -z \"$PKG\" ] && exit 1; "
+        "TAG=$(echo \"$PKG\" | tr '.-' '__'); "
+        "APK=$(pm path \"$PKG\" | head -n 1 | cut -d: -f2); "
+        "LIB=\"$(dirname \"$APK\")/lib/arm64/libhermesadbtunnel.so\"; "
+        "[ ! -f \"$LIB\" ] && exit 1; "
+        "DST=\"/data/local/tmp/hermes-adbd-$TAG\"; "
+        "PUB=\"/data/local/tmp/hermes-adbkey-$TAG.pub\"; "
+        "LOG=\"/data/local/tmp/hermes-adbd-$TAG.log\"; "
+        "S1=$(sha256sum \"$LIB\" 2>/dev/null | cut -d' ' -f1); "
+        "S2=$(sha256sum \"$DST\" 2>/dev/null | cut -d' ' -f1); "
+        "if [ -n \"$S1\" ] && [ \"$S1\" != \"$S2\" ] && [ -f \"$PUB\" ]; then "
+        "  LISTEN=$(ps -ef | grep \"hermes-adbd-$TAG\" | grep -v grep | sed -n 's/.*-adb-listen \\([^ ]*\\).*/\\1/p' | head -n 1); "
+        "  [ -z \"$LISTEN\" ] && LISTEN=127.0.0.1:15576; "
+        "  cp \"$LIB\" \"$DST.new\" && chmod 700 \"$DST.new\" && mv \"$DST.new\" \"$DST\"; "
+        "  (sleep 1; pkill -f \"hermes-adbd-$TAG\" || true; sleep 1; "
+        "   nohup \"$DST\" -local-adbd -adb-listen \"$LISTEN\" -adb-pubkey \"$PUB\" </dev/null >\"$LOG\" 2>&1 &) >/dev/null 2>&1 & "
+        "  echo UPDATED; "
+        "else "
+        "  echo CURRENT; "
+        "fi"
+    )
+    try:
+        subprocess.run(["adb", "connect", target], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)
+        res = subprocess.run(
+            ["adb", "-s", target, "shell", script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if "UPDATED" in res.stdout:
+            time.sleep(3.5)
+            subprocess.run(["adb", "disconnect", target], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4.0)
+            subprocess.run(["adb", "connect", target], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6.0)
+        return res.returncode == 0
+    except Exception:
+        return False
