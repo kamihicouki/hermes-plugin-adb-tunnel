@@ -194,7 +194,10 @@ class _ForwardedLocalProtocol(asyncio.BufferedProtocol):
     def on_ssh_eof(self) -> None:
         if self._transport is not None and not self._transport.is_closing():
             if self._transport.can_write_eof():
-                self._transport.write_eof()
+                try:
+                    self._transport.write_eof()
+                except OSError:
+                    pass
 
     def close_from_ssh(self) -> None:
         if self.closed:
