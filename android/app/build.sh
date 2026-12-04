@@ -73,7 +73,7 @@ javac --release 17 -cp "${CP}" -d "${BUILD_DIR}/classes" \
   "${SCRIPT_DIR}/MainActivity.java"
 
 echo "[4/6] Running d8..."
-"${BUILD_TOOLS}/d8" --min-api 26 --lib "${PLATFORM_JAR}" --output "${BUILD_DIR}/dex" \
+"${BUILD_TOOLS}/d8" --min-api 31 --lib "${PLATFORM_JAR}" --output "${BUILD_DIR}/dex" \
   $(find "${BUILD_DIR}/classes" -name "*.class") \
   "${BUILD_DIR}/libs/zxing-core.jar"
 

@@ -9,8 +9,10 @@ import os
 from pathlib import Path
 import signal
 
+import time
+
 from .config import TunnelConfig, default_state_dir, load_runtime_metadata
-from .control import query_control_socket
+from .control import audit_device_readiness, install_apk_over_adb_shell, query_control_socket
 from .plugin import _detect_default_endpoint
 from .server import AdbTunnelServer
 
@@ -54,6 +56,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("target")
     p_rev = sub.add_parser("revoke", help="Revoke a paired device by device_id or label")
     p_rev.add_argument("device_id")
+    p_doc = sub.add_parser("doctor", help="Audit (and optionally enforce) Android 12+ unattended ADB settings")
+    p_doc.add_argument("--label", default="", help="Optional device label or device_id filter")
+    p_doc.add_argument("--apply", action="store_true", help="Apply unattended settings to reachable devices")
+    p_upd = sub.add_parser("update-all", help="Rolling update shared APK across paired online devices")
+    p_upd.add_argument("--label", default="", help="Optional device label or device_id filter")
     return p
 
 
@@ -174,6 +181,55 @@ def main(argv: list[str] | None = None) -> int:
         rec = server.store.revoke_device(target_id)
         print(json.dumps({"revoked": rec is not None, "device_id": target_id}))
         return 0 if rec is not None else 1
+
+    if args.command == "doctor":
+        resp = query_control_socket(state_dir, {"cmd": "status", "label": args.label})
+        snap = resp["data"] if (resp and resp.get("ok")) else server.status_snapshot(label=args.label)
+        results = []
+        all_ready = True
+        for dev in snap.get("devices", []):
+            item = audit_device_readiness(int(dev["assigned_port"]), apply_fixes=bool(args.apply))
+            item["device_id"] = dev["device_id"]
+            item["label"] = dev["label"]
+            item["tunnel_online"] = bool(dev.get("online"))
+            if not item.get("ready_for_unattended") or not item["tunnel_online"]:
+                all_ready = False
+            results.append(item)
+        print(json.dumps({"all_ready": all_ready, "devices": results}, ensure_ascii=False, indent=2))
+        return 0 if all_ready else 1
+
+    if args.command == "update-all":
+        apk = cfg.resolved_apk_path()
+        if apk is None or not apk.is_file():
+            print(json.dumps({"ok": False, "error": "Shared APK not found"}, ensure_ascii=False))
+            return 1
+        resp = query_control_socket(state_dir, {"cmd": "status", "label": args.label})
+        snap = resp["data"] if (resp and resp.get("ok")) else server.status_snapshot(label=args.label)
+        results = []
+        all_ok = True
+        for dev in snap.get("devices", []):
+            if not dev.get("online"):
+                results.append({"device_id": dev["device_id"], "label": dev["label"], "ok": False, "skipped": "offline"})
+                all_ok = False
+                continue
+            port = int(dev["assigned_port"])
+            inst = install_apk_over_adb_shell(port, apk)
+            time.sleep(5.0)
+            audit = audit_device_readiness(port, apply_fixes=True)
+            ok = bool(inst.get("ok")) and bool(audit.get("ready_for_unattended"))
+            if not ok:
+                all_ok = False
+            results.append(
+                {
+                    "device_id": dev["device_id"],
+                    "label": dev["label"],
+                    "ok": ok,
+                    "install": inst,
+                    "apk_sha256": audit.get("apk_sha256", ""),
+                }
+            )
+        print(json.dumps({"ok": all_ok, "apk": str(apk), "results": results}, ensure_ascii=False, indent=2))
+        return 0 if all_ok else 1
 
     return 1
 

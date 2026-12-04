@@ -242,13 +242,15 @@ public class RelayService extends Service {
                 return false;
             }
             try {
-                if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED
-                        && isWifiConnected()) {
-                    int enabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
-                    if (enabled == 0) {
-                        Log.i(TAG, "Enabling adb_wifi_enabled via WRITE_SECURE_SETTINGS for auto-recovery");
-                        Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
-                        sleepQuietly(1500);
+                if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED) {
+                    Settings.Global.putLong(getContentResolver(), "adb_allowed_connection_time", 0L);
+                    if (isWifiConnected()) {
+                        int enabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
+                        if (enabled == 0) {
+                            Log.i(TAG, "Enabling adb_wifi_enabled via WRITE_SECURE_SETTINGS for auto-recovery");
+                            Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
+                            sleepQuietly(1500);
+                        }
                     }
                 }
             } catch (Throwable t) {

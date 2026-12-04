@@ -664,9 +664,14 @@ func runWirelessBootstrap(
 	var script strings.Builder
 	if appPkg != "" {
 		fmt.Fprintf(&script, "dumpsys deviceidle whitelist +%s >/dev/null 2>&1 || true; ", appPkg)
+		fmt.Fprintf(&script, "cmd appops set %s RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; ", appPkg)
+		fmt.Fprintf(&script, "am set-standby-bucket %s active >/dev/null 2>&1 || true; ", appPkg)
 		fmt.Fprintf(&script, "pm grant %s android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true; ", appPkg)
 		fmt.Fprintf(&script, "pm grant %s android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true; ", appPkg)
 	}
+	script.WriteString("settings put global adb_allowed_connection_time 0 >/dev/null 2>&1 || true; ")
+	script.WriteString("settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true; ")
+	script.WriteString("settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true; ")
 	pubB64 := base64.StdEncoding.EncodeToString([]byte(pubLine + "\n"))
 	fmt.Fprintf(&script, "printf '%%s' %s | base64 -d > %s && chmod 600 %s; ",
 		shellSingleQuote(pubB64), shellSingleQuote(tmpPub), shellSingleQuote(tmpPub))

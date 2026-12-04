@@ -1114,17 +1114,23 @@ class AdbTunnelServer:
                     )
             return health
         if cmd == "update_alerts":
+            cur = self.alerts.load()
             acfg = AlertConfig(
-                enabled=bool(req.get("enabled", True)),
-                offline_threshold_seconds=int(req.get("offline_threshold_seconds", 300)),
-                battery_low_threshold=int(req.get("battery_low_threshold", 20)),
-                cooldown_seconds=int(req.get("cooldown_seconds", 1800)),
+                enabled=bool(req.get("enabled", cur.enabled)),
+                offline_threshold_seconds=int(req.get("offline_threshold_seconds", cur.offline_threshold_seconds)),
+                battery_low_threshold=int(req.get("battery_low_threshold", cur.battery_low_threshold)),
+                cooldown_seconds=int(req.get("cooldown_seconds", cur.cooldown_seconds)),
+                health_check_interval_seconds=int(
+                    req.get("health_check_interval_seconds", cur.health_check_interval_seconds)
+                ),
+                webhook_url=str(req.get("webhook_url", cur.webhook_url) or ""),
             )
             saved = self.alerts.save(acfg)
             return asdict(saved)
         raise ValueError(f"unknown command: {cmd}")
 
     async def _alert_loop(self) -> None:
+        last_health_sweep = 0.0
         try:
             while self.is_running:
                 await asyncio.sleep(60)
@@ -1132,10 +1138,44 @@ class AdbTunnelServer:
                 if not acfg.enabled:
                     continue
                 now = time.time()
+                run_health = (now - last_health_sweep) >= acfg.health_check_interval_seconds
+                if run_health:
+                    last_health_sweep = now
+
                 for dev in self.store.list_devices():
                     slot = self._slots.get(dev.device_id)
-                    if slot is None or slot.active_session is not None:
+                    if slot is not None and slot.active_session is not None:
                         self.alerts.clear_key(f"offline:{dev.device_id}")
+                        if run_health:
+                            health = await asyncio.to_thread(probe_device_adb_health, dev.assigned_port)
+                            slot.last_health = health
+                            if health.get("model"):
+                                self.store.touch_device(dev.device_id, model=str(health["model"]))
+                            if health.get("adb_state") != "device":
+                                self._schedule_adb_refresh(dev.device_id, dev.assigned_port)
+                                key = f"adb_unhealthy:{dev.device_id}"
+                                if self.alerts.should_emit(key, acfg.cooldown_seconds, now=now):
+                                    self.alerts.record(
+                                        kind="adb_offline",
+                                        device_id=dev.device_id,
+                                        label=dev.label,
+                                        message=f"Tunnel online on :{dev.assigned_port} but ADB state is {health.get('adb_state')}",
+                                    )
+                            else:
+                                self.alerts.clear_key(f"adb_unhealthy:{dev.device_id}")
+                                bat = health.get("battery_level")
+                                plugged = health.get("battery_plugged")
+                                if bat is not None and int(bat) <= acfg.battery_low_threshold and not plugged:
+                                    key = f"battery:{dev.device_id}"
+                                    if self.alerts.should_emit(key, acfg.cooldown_seconds, now=now):
+                                        self.alerts.record(
+                                            kind="low_battery",
+                                            device_id=dev.device_id,
+                                            label=dev.label,
+                                            message=f"Battery low: {bat}% unplugged (threshold {acfg.battery_low_threshold}%)",
+                                        )
+                        continue
+                    if slot is None:
                         continue
                     offline_s = int(max(0.0, now - slot.offline_since))
                     if offline_s >= acfg.offline_threshold_seconds:
