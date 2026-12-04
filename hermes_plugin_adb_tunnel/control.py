@@ -239,7 +239,7 @@ def query_control_socket(state_dir: Path, payload: dict[str, Any], timeout_s: fl
         s.close()
 
 
-def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: float = 12.0) -> dict[str, Any]:
+def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: float = 25.0) -> dict[str, Any]:
     """Audits (and optionally enforces) Android 12+ long-term unattended ADB settings."""
     target = f"127.0.0.1:{port}"
     report: dict[str, Any] = {
@@ -254,8 +254,8 @@ def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: f
         "warnings": [],
     }
     try:
-        subprocess.run(["adb", "connect", target], capture_output=True, text=True, timeout=5.0)
-        st = subprocess.run(["adb", "-s", target, "get-state"], capture_output=True, text=True, timeout=5.0)
+        subprocess.run(["adb", "connect", target], capture_output=True, text=True, timeout=6.0)
+        st = subprocess.run(["adb", "-s", target, "get-state"], capture_output=True, text=True, timeout=6.0)
         if st.returncode != 0 or st.stdout.strip() != "device":
             report["adb_state"] = st.stdout.strip() or "offline"
             report["warnings"].append("ADB shell unreachable")
@@ -290,7 +290,7 @@ def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: f
             "echo \"BG=$(cmd appops get $PKG RUN_ANY_IN_BACKGROUND 2>/dev/null | tr '\\n' ' ')\"; "
             "echo \"ADB_TTL=$(settings get global adb_allowed_connection_time)\"; "
             "echo \"PHANTOM=$(settings get global settings_enable_monitor_phantom_procs)\"; "
-            "echo \"LOCK=$(locksettings get-disabled 2>/dev/null || echo unknown)\""
+            "echo \"LOCK=$(timeout 2 locksettings get-disabled 2>/dev/null || echo unknown)\""
         )
         res = subprocess.run(["adb", "-s", target, "shell", audit_cmd], capture_output=True, text=True, timeout=timeout_s)
         kv: dict[str, str] = {}

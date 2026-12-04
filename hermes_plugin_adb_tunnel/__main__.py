@@ -199,10 +199,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all_ready else 1
 
     if args.command == "update-all":
+        import hashlib
+
         apk = cfg.resolved_apk_path()
         if apk is None or not apk.is_file():
             print(json.dumps({"ok": False, "error": "Shared APK not found"}, ensure_ascii=False))
             return 1
+        expected_sha = hashlib.sha256(apk.read_bytes()).hexdigest()
         resp = query_control_socket(state_dir, {"cmd": "status", "label": args.label})
         snap = resp["data"] if (resp and resp.get("ok")) else server.status_snapshot(label=args.label)
         results = []
@@ -213,10 +216,31 @@ def main(argv: list[str] | None = None) -> int:
                 all_ok = False
                 continue
             port = int(dev["assigned_port"])
+            pre = audit_device_readiness(port, apply_fixes=False)
+            if pre.get("apk_sha256") == expected_sha:
+                audit = audit_device_readiness(port, apply_fixes=True)
+                ok = bool(audit.get("ready_for_unattended"))
+                if not ok:
+                    all_ok = False
+                results.append(
+                    {
+                        "device_id": dev["device_id"],
+                        "label": dev["label"],
+                        "ok": ok,
+                        "already_up_to_date": True,
+                        "apk_sha256": expected_sha,
+                    }
+                )
+                continue
+
             inst = install_apk_over_adb_shell(port, apk)
-            time.sleep(5.0)
-            audit = audit_device_readiness(port, apply_fixes=True)
-            ok = bool(inst.get("ok")) and bool(audit.get("ready_for_unattended"))
+            audit: dict[str, object] = {}
+            for _ in range(4):
+                time.sleep(5.0)
+                audit = audit_device_readiness(port, apply_fixes=True)
+                if audit.get("apk_sha256") == expected_sha:
+                    break
+            ok = (audit.get("apk_sha256") == expected_sha) and bool(audit.get("ready_for_unattended"))
             if not ok:
                 all_ok = False
             results.append(
@@ -228,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
                     "apk_sha256": audit.get("apk_sha256", ""),
                 }
             )
-        print(json.dumps({"ok": all_ok, "apk": str(apk), "results": results}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": all_ok, "expected_sha256": expected_sha, "results": results}, ensure_ascii=False, indent=2))
         return 0 if all_ok else 1
 
     return 1
