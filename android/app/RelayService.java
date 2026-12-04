@@ -39,13 +39,18 @@ public class RelayService extends Service {
     private static final String TAG = "HermesAdbRelay";
     private static final String CHANNEL_ID = "hermes_adb_tunnel";
     private static final int NOTIFICATION_ID = 15401;
-    private static final long LOCAL_ADBD_CHECK_INTERVAL_MS = 30_000L;
+    // 180s idle interval (6x fewer wakeups); completely parked when offline or using system adbd.
+    private static final long LOCAL_ADBD_CHECK_INTERVAL_MS = 180_000L;
     private static final long LOCAL_ADBD_MAX_BACKOFF_MS = 300_000L;
 
     public static final String ACTION_START = "dev.hermes.adbtunnel.ACTION_START";
     public static final String ACTION_STOP = "dev.hermes.adbtunnel.ACTION_STOP";
+    public static final String ACTION_PROVISION = "dev.hermes.adbtunnel.ACTION_PROVISION";
     public static final String ACTION_STATUS_CHANGED = "dev.hermes.adbtunnel.ACTION_STATUS_CHANGED";
     public static final String EXTRA_STATUS = "status";
+    public static final String EXTRA_PAIR_URI = "pair_uri";
+    public static final String EXTRA_TARGET_ADDR = "target_addr";
+    public static final String EXTRA_KEEPALIVE_SEC = "keepalive_sec";
 
     private static volatile String currentStatus = "Stopped";
     private static volatile boolean running = false;
@@ -85,6 +90,30 @@ public class RelayService extends Service {
             stopAll();
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        if (ACTION_PROVISION.equals(action) && intent != null) {
+            final String pairUri = intent.getStringExtra(EXTRA_PAIR_URI);
+            final String targetOverride = intent.getStringExtra(EXTRA_TARGET_ADDR);
+            final int keepaliveSec = intent.getIntExtra(EXTRA_KEEPALIVE_SEC, 0);
+            running = true;
+            startForegroundWithNotification("Provisioning Hermes ADB tunnel...");
+            new Thread(() -> {
+                Provision.PairResult res = Provision.pairWithUriAndOptions(
+                        RelayService.this, pairUri, targetOverride, keepaliveSec);
+                if (!res.ok) {
+                    Log.e(TAG, "Headless provision failed: " + res.message);
+                    updateStatus("Provision failed: " + res.message);
+                    stopAll();
+                    stopSelf();
+                    return;
+                }
+                Log.i(TAG, "Headless provision succeeded: " + res.message);
+                wakeLocalAdbdWatchdog();
+                stopTunnelProcess();
+                startSupervisor();
+            }, "HermesHeadlessProvision").start();
+            return START_STICKY;
         }
 
         Provision.Config cfg = Provision.loadConfig(this);
@@ -185,27 +214,7 @@ public class RelayService extends Service {
     }
 
     private boolean isLocalAdbdReachable() {
-        String addr = localAdbdAddr;
-        if (addr == null) {
-            return false;
-        }
-        int sep = addr.lastIndexOf(':');
-        if (sep <= 0 || sep >= addr.length() - 1) {
-            return false;
-        }
-        String host = addr.substring(0, sep);
-        int port;
-        try {
-            port = Integer.parseInt(addr.substring(sep + 1));
-        } catch (NumberFormatException e) {
-            return false;
-        }
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress(host, port), 500);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return Provision.isTcpReachable(localAdbdAddr, 500);
     }
 
     private void wakeLocalAdbdWatchdog() {
@@ -286,9 +295,15 @@ public class RelayService extends Service {
         long waitMs = LOCAL_ADBD_CHECK_INTERVAL_MS;
         boolean lastKnownUp = isLocalAdbdReachable();
         while (running) {
+            Provision.Config cfg = Provision.loadConfig(this);
+            boolean parkForever = !networkReady.get() || Provision.usesExternalAdbd(this, cfg);
             synchronized (watchdogLock) {
                 try {
-                    watchdogLock.wait(waitMs);
+                    if (parkForever) {
+                        watchdogLock.wait();
+                    } else {
+                        watchdogLock.wait(waitMs);
+                    }
                 } catch (InterruptedException ignored) {
                     if (!running) {
                         break;
@@ -297,6 +312,10 @@ public class RelayService extends Service {
             }
             if (!running) {
                 break;
+            }
+            cfg = Provision.loadConfig(this);
+            if (!networkReady.get() || Provision.usesExternalAdbd(this, cfg)) {
+                continue;
             }
             if (isLocalAdbdReachable()) {
                 if (!lastKnownUp) {
@@ -342,14 +361,18 @@ public class RelayService extends Service {
                 sleepQuietly(3000);
                 continue;
             }
-            ensureLocalAdbd();
+            boolean externalAdbd = Provision.usesExternalAdbd(this, cfg);
+            String targetAddr = Provision.effectiveTargetAddr(this, cfg);
+            if (!externalAdbd) {
+                ensureLocalAdbd();
+            }
 
             List<String> cmd = new ArrayList<>();
             cmd.add(Provision.nativeBinaryPath(this));
             cmd.add("-config");
             cmd.add(Provision.configFile(this).getAbsolutePath());
             cmd.add("-target");
-            cmd.add(localAdbdAddr);
+            cmd.add(targetAddr);
 
             try {
                 updateStatus("Connecting to " + cfg.endpoint + " (" + cfg.deviceId + " -> :" + cfg.assignedPort + ")");

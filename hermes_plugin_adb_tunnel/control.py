@@ -318,23 +318,23 @@ def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: f
         report["apk_sha256"] = kv.get("SHA", "")
 
         checks = {
-            "android_12_plus": sdk >= 31,
+            "android_11_plus": sdk >= 30,
             "write_secure_settings": int(kv.get("WSS", "0") or 0) > 0,
             "doze_whitelisted": int(kv.get("DOZE", "0") or 0) > 0,
             "background_allowed": "allow" in kv.get("BG", "").lower() or "default" in kv.get("BG", "").lower(),
             "adb_key_expiry_disabled": kv.get("ADB_TTL", "") == "0",
-            "phantom_killer_disabled": kv.get("PHANTOM", "").lower() in ("false", "0"),
+            "phantom_killer_disabled": (sdk < 31) or (kv.get("PHANTOM", "").lower() in ("false", "0")),
             "lockscreen_disabled_for_boot": kv.get("LOCK", "").lower() == "true",
         }
         report["checks"] = checks
-        if not checks["android_12_plus"]:
-            report["warnings"].append(f"Unsupported Android SDK {sdk} (requires Android 12+ / SDK 31+)")
+        if not checks["android_11_plus"]:
+            report["warnings"].append(f"Unsupported Android SDK {sdk} (requires Android 11+ / SDK 30+)")
         if not checks["lockscreen_disabled_for_boot"]:
             report["warnings"].append("Screen lock enabled: device requires manual unlock once after physical reboot before BOOT_COMPLETED fires")
         core_ok = all(
             checks[k]
             for k in (
-                "android_12_plus",
+                "android_11_plus",
                 "write_secure_settings",
                 "doze_whitelisted",
                 "background_allowed",

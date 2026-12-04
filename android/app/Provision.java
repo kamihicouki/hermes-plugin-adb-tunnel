@@ -49,15 +49,20 @@ public final class Provision {
         public final int assignedPort;
         public final String keyPath;
         public final String adbPubkeyPath;
+        public final String targetAddr;
+        public final int keepaliveSeconds;
 
         public Config(String endpoint, String hostFingerprint, String deviceId,
-                      int assignedPort, String keyPath, String adbPubkeyPath) {
+                      int assignedPort, String keyPath, String adbPubkeyPath,
+                      String targetAddr, int keepaliveSeconds) {
             this.endpoint = endpoint;
             this.hostFingerprint = hostFingerprint;
             this.deviceId = deviceId;
             this.assignedPort = assignedPort;
             this.keyPath = keyPath;
             this.adbPubkeyPath = adbPubkeyPath;
+            this.targetAddr = targetAddr != null ? targetAddr : "";
+            this.keepaliveSeconds = keepaliveSeconds;
         }
     }
 
@@ -115,6 +120,44 @@ public final class Provision {
         return "127.0.0.1:" + port;
     }
 
+    public static String effectiveTargetAddr(Context ctx, Config cfg) {
+        if (cfg != null && cfg.targetAddr != null && !cfg.targetAddr.trim().isEmpty()) {
+            return cfg.targetAddr.trim();
+        }
+        return localAdbdAddrForPackage(ctx);
+    }
+
+    public static boolean usesExternalAdbd(Context ctx, Config cfg) {
+        if (cfg == null || cfg.targetAddr == null) {
+            return false;
+        }
+        String custom = cfg.targetAddr.trim();
+        return !custom.isEmpty() && !custom.equals(localAdbdAddrForPackage(ctx));
+    }
+
+    public static boolean isTcpReachable(String addr, int timeoutMs) {
+        if (addr == null) {
+            return false;
+        }
+        int sep = addr.lastIndexOf(':');
+        if (sep <= 0 || sep >= addr.length() - 1) {
+            return false;
+        }
+        String host = addr.substring(0, sep);
+        int port;
+        try {
+            port = Integer.parseInt(addr.substring(sep + 1));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress(host, port), timeoutMs);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static boolean isPaired(Context ctx) {
         return loadConfig(ctx) != null;
     }
@@ -141,10 +184,12 @@ public final class Provision {
             int port = obj.optInt("assigned_port", 0);
             String keyPath = obj.optString("key_path", keyFile(ctx).getAbsolutePath());
             String adbPub = obj.optString("adb_pubkey_path", adbPubkeyFile(ctx).getAbsolutePath());
+            String targetAddr = obj.optString("target_addr", "").trim();
+            int keepaliveSeconds = obj.optInt("keepalive_seconds", 0);
             if (endpoint.isEmpty() || deviceId.isEmpty() || port <= 0) {
                 return null;
             }
-            return new Config(endpoint, fp, deviceId, port, keyPath, adbPub);
+            return new Config(endpoint, fp, deviceId, port, keyPath, adbPub, targetAddr, keepaliveSeconds);
         } catch (Throwable t) {
             Log.e(TAG, "Failed to parse tunnel_config.json", t);
             return null;
@@ -332,6 +377,10 @@ public final class Provision {
     }
 
     public static PairResult pairWithUri(Context ctx, String uri) {
+        return pairWithUriAndOptions(ctx, uri, "", 0);
+    }
+
+    public static PairResult pairWithUriAndOptions(Context ctx, String uri, String saveTargetAddr, int saveKeepaliveSec) {
         if (uri == null) {
             return new PairResult(false, "Empty pairing URI", null);
         }
@@ -350,6 +399,14 @@ public final class Provision {
         args.add(configFile(ctx).getAbsolutePath());
         args.add("-adb-pubkey");
         args.add(adbPubkeyFile(ctx).getAbsolutePath());
+        if (saveTargetAddr != null && !saveTargetAddr.trim().isEmpty()) {
+            args.add("-save-target");
+            args.add(saveTargetAddr.trim());
+        }
+        if (saveKeepaliveSec > 0) {
+            args.add("-save-keepalive");
+            args.add(String.valueOf(saveKeepaliveSec));
+        }
 
         ExecResult res = runNative(ctx, args);
         if (!res.ok) {

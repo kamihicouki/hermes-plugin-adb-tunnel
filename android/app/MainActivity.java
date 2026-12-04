@@ -428,7 +428,7 @@ public class MainActivity extends Activity {
         refreshUi();
     }
 
-    private void updateReadinessBanner(Provision.Config cfg, boolean tunnelConnected, boolean adbdAlive, boolean hasWireless) {
+    private void updateReadinessBanner(Provision.Config cfg, boolean tunnelConnected, boolean adbdAlive, boolean hasWireless, boolean externalAdbd, String targetAddr) {
         if (cfg == null) {
             readinessView.setBackgroundColor(0xFF4E342E);
             readinessView.setText("Hermes Control: NOT READY\nNext: Tap '1. Scan 1-QR / Pairing QR' or open the 1-QR link");
@@ -436,11 +436,13 @@ public class MainActivity extends Activity {
         }
         if (tunnelConnected && adbdAlive) {
             readinessView.setBackgroundColor(0xFF1B5E20);
-            readinessView.setText("Hermes Control: READY (127.0.0.1:" + cfg.assignedPort + ")\nTunnel connected and LocalADB running");
+            readinessView.setText("Hermes Control: READY (127.0.0.1:" + cfg.assignedPort + ")\nTunnel connected and ADB target (" + targetAddr + ") running");
             return;
         }
         readinessView.setBackgroundColor(0xFF5D4037);
-        if (!adbdAlive && !hasWireless) {
+        if (externalAdbd && !adbdAlive) {
+            readinessView.setText("Hermes Control: NOT READY (System ADB stopped on " + targetAddr + ")\nEnable TCP ADB on " + targetAddr);
+        } else if (!adbdAlive && !hasWireless) {
             readinessView.setText("Hermes Control: NOT READY (LocalADB stopped)\nNext: Tap '2. Pair Wireless Debugging (Notification)'");
         } else if (!adbdAlive) {
             readinessView.setText("Hermes Control: NOT READY (LocalADB stopped)\nNext: Tap '3. Bootstrap Local ADBD Now'");
@@ -455,29 +457,30 @@ public class MainActivity extends Activity {
         boolean hasWireless = Provision.hasWirelessIdentity(this);
         boolean hasSecureSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
                 == PackageManager.PERMISSION_GRANTED;
-        String localAddr = Provision.localAdbdAddrForPackage(this);
+        Provision.Config cfg = Provision.loadConfig(this);
+        boolean externalAdbd = Provision.usesExternalAdbd(this, cfg);
+        String targetAddr = Provision.effectiveTargetAddr(this, cfg);
         String tunnelStatus = RelayService.getCurrentStatus();
         boolean tunnelConnected = tunnelStatus != null && tunnelStatus.startsWith("Connected:");
-        Provision.Config cfg = Provision.loadConfig(this);
 
         statusView.setText(
                 "Tunnel:    " + tunnelStatus + "\n"
-                        + "LocalADB:  checking " + localAddr + "...\n"
-                        + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
-                        + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
+                        + "TargetADB: checking " + targetAddr + "...\n"
+                        + "Wireless:  " + (externalAdbd ? "DIRECT (" + targetAddr + ")" : (hasWireless ? "PAIRED" : "NOT PAIRED") + (hasSecureSettings ? " (Auto-Reboot ON)" : "")) + "\n"
                         + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
         );
 
         new Thread(() -> {
-            boolean adbdAlive = Provision.pingLocalAdbd(this, localAddr);
+            boolean adbdAlive = externalAdbd
+                    ? Provision.isTcpReachable(targetAddr, 500)
+                    : Provision.pingLocalAdbd(this, targetAddr);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                updateReadinessBanner(cfg, tunnelConnected, adbdAlive, hasWireless);
+                updateReadinessBanner(cfg, tunnelConnected, adbdAlive, hasWireless, externalAdbd, targetAddr);
                 statusView.setText(
                         "Tunnel:    " + tunnelStatus + "\n"
-                                + "LocalADB:  " + (adbdAlive ? ("RUNNING (" + localAddr + ")") : "STOPPED (tap Step 2/3 below)") + "\n"
-                                + "Wireless:  " + (hasWireless ? "PAIRED" : "NOT PAIRED")
-                                + (hasSecureSettings ? " (Auto-Reboot ON)" : "") + "\n"
+                                + "TargetADB: " + (adbdAlive ? ("RUNNING (" + targetAddr + ")") : ("STOPPED (" + targetAddr + ")")) + "\n"
+                                + "Wireless:  " + (externalAdbd ? "DIRECT (" + targetAddr + ")" : (hasWireless ? "PAIRED" : "NOT PAIRED") + (hasSecureSettings ? " (Auto-Reboot ON)" : "")) + "\n"
                                 + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
                 );
             });
@@ -490,6 +493,7 @@ public class MainActivity extends Activity {
                     "Paired Endpoint: " + cfg.endpoint + "\n"
                             + "Device ID:       " + cfg.deviceId + "\n"
                             + "Loopback Port:   127.0.0.1:" + cfg.assignedPort + "\n"
+                            + "Target ADB:      " + targetAddr + "\n"
                             + "Host Pin:        " + cfg.hostFingerprint
             );
         }

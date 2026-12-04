@@ -31,8 +31,10 @@ import (
 )
 
 const (
-	defaultKeepaliveInterval   = 55 * time.Second
-	defaultWSKeepaliveInterval = 40 * time.Second
+	// 75s stays safely below Cloudflare's 100s WebSocket idle timeout while
+	// halving LTE/5G RRC_CONNECTED radio tail wakeups compared to 40s.
+	defaultKeepaliveInterval   = 75 * time.Second
+	defaultWSKeepaliveInterval = 75 * time.Second
 	defaultKeepaliveTimeout    = 15 * time.Second
 )
 
@@ -43,6 +45,8 @@ type tunnelConfig struct {
 	AssignedPort         int    `json:"assigned_port"`
 	KeyPath              string `json:"key_path"`
 	AdbPubkeyPath        string `json:"adb_pubkey_path,omitempty"`
+	TargetAddr           string `json:"target_addr,omitempty"`
+	KeepaliveSeconds     int    `json:"keepalive_seconds,omitempty"`
 	CfAccessClientID     string `json:"cf_access_client_id,omitempty"`
 	CfAccessClientSecret string `json:"cf_access_client_secret,omitempty"`
 }
@@ -203,7 +207,7 @@ func parsePairingURI(rawURI string) (parsedPairParams, error) {
 	}, nil
 }
 
-func runPair(rawPairInput, keyPath, configPath, adbPubkeyPath string) error {
+func runPair(rawPairInput, keyPath, configPath, adbPubkeyPath, saveTargetAddr string, saveKeepaliveSec int) error {
 	pairURI, err := resolveEnrollURLIfNeeded(rawPairInput)
 	if err != nil {
 		return err
@@ -269,6 +273,21 @@ func runPair(rawPairInput, keyPath, configPath, adbPubkeyPath string) error {
 		}
 	}
 
+	var prev tunnelConfig
+	if configPath != "" {
+		if rawPrev, err := os.ReadFile(configPath); err == nil {
+			_ = json.Unmarshal(rawPrev, &prev)
+		}
+	}
+	effTarget := strings.TrimSpace(saveTargetAddr)
+	if effTarget == "" {
+		effTarget = strings.TrimSpace(prev.TargetAddr)
+	}
+	effKeepalive := saveKeepaliveSec
+	if effKeepalive <= 0 {
+		effKeepalive = prev.KeepaliveSeconds
+	}
+
 	saved := tunnelConfig{
 		Endpoint:             params.Endpoint,
 		HostFingerprint:      params.HostFP,
@@ -276,6 +295,8 @@ func runPair(rawPairInput, keyPath, configPath, adbPubkeyPath string) error {
 		AssignedPort:         info.AssignedPort,
 		KeyPath:              keyPath,
 		AdbPubkeyPath:        adbPubkeyPath,
+		TargetAddr:           effTarget,
+		KeepaliveSeconds:     effKeepalive,
 		CfAccessClientID:     params.CfAccessClientID,
 		CfAccessClientSecret: params.CfAccessClientSecret,
 	}
@@ -447,12 +468,21 @@ func main() {
 	appPkg := flag.String("app-pkg", "", "Android applicationId for self-granting permissions during bootstrap")
 
 	pairURI := flag.String("pair", "", "one-time QR pairing URI (hermes-adb://pair?...) or HTTPS enroll URL")
+	saveTargetAddr := flag.String("save-target", "", "optional persistent target_addr saved into tunnel_config.json during -pair")
+	saveKeepaliveSec := flag.Int("save-keepalive", 0, "optional persistent keepalive_seconds saved into tunnel_config.json during -pair")
 	keyFile := flag.String("key", "", "device Ed25519 private key path")
 	configFile := flag.String("config", "", "path to tunnel_config.json")
 	targetAddr := flag.String("target", "127.0.0.1:15555", "local ADB daemon target address")
-	keepaliveInterval := flag.Duration("keepalive-interval", 0, "SSH keepalive interval (0 = auto 40s WS / 55s TCP)")
+	keepaliveInterval := flag.Duration("keepalive-interval", 0, "SSH keepalive interval (0 = auto 75s)")
 	keepaliveTimeout := flag.Duration("keepalive-timeout", defaultKeepaliveTimeout, "SSH keepalive timeout")
 	flag.Parse()
+
+	targetExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "target" {
+			targetExplicit = true
+		}
+	})
 
 	if *pingADBD {
 		if pingLocalADBD(*adbListen) {
@@ -493,7 +523,7 @@ func main() {
 		if *keyFile == "" {
 			log.Fatal("-pair requires -key")
 		}
-		if err := runPair(*pairURI, *keyFile, *configFile, *adbPubkey); err != nil {
+		if err := runPair(*pairURI, *keyFile, *configFile, *adbPubkey, *saveTargetAddr, *saveKeepaliveSec); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -526,7 +556,15 @@ func main() {
 		Timeout:           12 * time.Second,
 	}
 
+	effTarget := *targetAddr
+	if !targetExplicit && strings.TrimSpace(tc.TargetAddr) != "" {
+		effTarget = strings.TrimSpace(tc.TargetAddr)
+	}
+
 	kaInt := *keepaliveInterval
+	if kaInt <= 0 && tc.KeepaliveSeconds > 0 {
+		kaInt = time.Duration(tc.KeepaliveSeconds) * time.Second
+	}
 	if kaInt <= 0 {
 		if isWebSocketEndpoint(tc.Endpoint) {
 			kaInt = defaultWSKeepaliveInterval
@@ -546,7 +584,7 @@ func main() {
 	backoff := 2 * time.Second
 	for {
 		start := time.Now()
-		err := runRelayOnce(tc.Endpoint, wsHdrs, cfg, tc.AssignedPort, *targetAddr, kaInt, kaOut)
+		err := runRelayOnce(tc.Endpoint, wsHdrs, cfg, tc.AssignedPort, effTarget, kaInt, kaOut)
 		if time.Since(start) > 30*time.Second {
 			backoff = 2 * time.Second
 		} else {

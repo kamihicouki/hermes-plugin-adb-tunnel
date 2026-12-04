@@ -35,7 +35,17 @@ ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
 BUILD_TOOLS="${BUILD_TOOLS:-$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)}"
 PLATFORM_JAR="${PLATFORM_JAR:-$(ls -d "${ANDROID_HOME}/platforms/android-"*/android.jar | sort -V | tail -n 1)}"
 
+if [[ -z "${JAVA_HOME:-}" ]]; then
+  for cand in /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home \
+              /opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home; do
+    if [[ -d "${cand}" ]]; then
+      JAVA_HOME="${cand}"
+      break
+    fi
+  done
+fi
 if [[ -n "${JAVA_HOME:-}" ]]; then
+  export JAVA_HOME
   export PATH="${JAVA_HOME}/bin:${PATH}"
 fi
 
@@ -73,7 +83,7 @@ javac --release 17 -cp "${CP}" -d "${BUILD_DIR}/classes" \
   "${SCRIPT_DIR}/MainActivity.java"
 
 echo "[4/6] Running d8..."
-"${BUILD_TOOLS}/d8" --min-api 31 --lib "${PLATFORM_JAR}" --output "${BUILD_DIR}/dex" \
+"${BUILD_TOOLS}/d8" --min-api 30 --lib "${PLATFORM_JAR}" --output "${BUILD_DIR}/dex" \
   $(find "${BUILD_DIR}/classes" -name "*.class") \
   "${BUILD_DIR}/libs/zxing-core.jar"
 

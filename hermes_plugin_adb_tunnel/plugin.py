@@ -55,7 +55,7 @@ def _config_from_ctx(ctx: Any) -> TunnelConfig:
     require_cf_service_token = bool(ctx.get_config("require_cf_service_token", False))
     port_start = _parse_optional_int(ctx.get_config("port_range_start", 15401), 15401)
     port_end = _parse_optional_int(ctx.get_config("port_range_end", 15499), 15499)
-    keepalive_interval = _parse_optional_int(ctx.get_config("keepalive_interval", 45), 45)
+    keepalive_interval = _parse_optional_int(ctx.get_config("keepalive_interval", 110), 110)
     keepalive_timeout = _parse_optional_int(ctx.get_config("keepalive_timeout", 20), 20)
     auto_start = bool(ctx.get_config("auto_start", True))
     adb_pubkey_path = str(ctx.get_config("adb_pubkey_path", "") or "").strip()

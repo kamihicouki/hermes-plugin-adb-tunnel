@@ -387,28 +387,60 @@ func TestSpake2ClientServerAndRealAdbPairInterop(t *testing.T) {
 		adbPath = "/opt/homebrew/bin/adb"
 	}
 	if _, statErr := exec.LookPath(adbPath); statErr == nil {
-		addrReal, gotReal, errReal := startMockPairingServer("731604")
-		cmd := exec.Command(adbPath, "pair", addrReal, "731604")
-		cmd.Env = append(cmd.Environ(), "HOME="+dir, "ADB_VENDOR_KEYS="+dir)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			select {
-			case srvErr := <-errReal:
-				t.Fatalf("real `adb pair` reached mock server and failed: srvErr=%v adbErr=%v out=%s", srvErr, err, string(out))
-			case <-time.After(250 * time.Millisecond):
-				t.Logf("skipping real `adb pair` check (local adb daemon unavailable in sandbox): %v (%s)", err, strings.TrimSpace(string(out)))
-			}
-		} else {
-			select {
-			case got := <-gotReal:
-				if len(got) < 32 {
-					t.Fatalf("unexpected key from real adb pair: %q", got)
+		// Use an isolated ANDROID_ADB_SERVER_PORT so unit tests never kill or hijack the host's tcp:5037 adb server.
+		probeLn, lnErr := net.Listen("tcp4", "127.0.0.1:0")
+		if lnErr == nil {
+			isolatedPort := probeLn.Addr().(*net.TCPAddr).Port
+			_ = probeLn.Close()
+			adbEnv := append(
+				exec.Command(adbPath).Environ(),
+				"HOME="+dir,
+				"ADB_VENDOR_KEYS="+dir,
+				"ANDROID_ADB_SERVER_PORT="+itoa(isolatedPort),
+			)
+			defer func() {
+				killCmd := exec.Command(adbPath, "kill-server")
+				killCmd.Env = adbEnv
+				_ = killCmd.Run()
+			}()
+
+			addrReal, gotReal, errReal := startMockPairingServer("731604")
+			cmd := exec.Command(adbPath, "pair", addrReal, "731604")
+			cmd.Env = adbEnv
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				select {
+				case srvErr := <-errReal:
+					t.Fatalf("real `adb pair` reached mock server and failed: srvErr=%v adbErr=%v out=%s", srvErr, err, string(out))
+				case <-time.After(250 * time.Millisecond):
+					t.Logf("skipping real `adb pair` check (local adb daemon unavailable in sandbox): %v (%s)", err, strings.TrimSpace(string(out)))
 				}
-			case srvErr := <-errReal:
-				t.Fatalf("server error with real adb pair: %v", srvErr)
-			case <-time.After(5 * time.Second):
-				t.Fatal("timeout waiting for real adb pair")
+			} else {
+				select {
+				case got := <-gotReal:
+					if len(got) < 32 {
+						t.Fatalf("unexpected key from real adb pair: %q", got)
+					}
+				case srvErr := <-errReal:
+					t.Fatalf("server error with real adb pair: %v", srvErr)
+				case <-time.After(5 * time.Second):
+					t.Fatal("timeout waiting for real adb pair")
+				}
 			}
 		}
 	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
 }

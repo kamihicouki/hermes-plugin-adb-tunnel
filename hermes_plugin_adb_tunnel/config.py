@@ -121,7 +121,7 @@ class TunnelConfig:
     require_cf_service_token: bool = False
     port_range_start: int = 15401
     port_range_end: int = 15499
-    keepalive_interval: int = 45
+    keepalive_interval: int = 110
     keepalive_timeout: int = 20
     auto_start: bool = True
     state_dir: Path = field(default_factory=default_state_dir)
