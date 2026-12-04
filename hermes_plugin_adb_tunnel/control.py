@@ -276,7 +276,13 @@ def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: f
                 "settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true; "
                 "settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true"
             )
-            subprocess.run(["adb", "-s", target, "shell", fix_cmd], capture_output=True, text=True, timeout=timeout_s)
+            subprocess.run(
+                ["adb", "-s", target, "shell", fix_cmd],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
 
         audit_cmd = (
             "PKG=$(pm list packages | grep -E 'hermes\\.adbtunnel$' | head -n 1 | cut -d: -f2); "
@@ -285,14 +291,20 @@ def audit_device_readiness(port: int, *, apply_fixes: bool = False, timeout_s: f
             "echo \"SDK=$(getprop ro.build.version.sdk)\"; "
             "echo \"PKG=$PKG\"; "
             "echo \"SHA=$(sha256sum $APK 2>/dev/null | cut -d' ' -f1)\"; "
-            "echo \"WSS=$(dumpsys package $PKG 2>/dev/null | grep -c 'WRITE_SECURE_SETTINGS: granted=true')\"; "
-            "echo \"DOZE=$(dumpsys deviceidle whitelist 2>/dev/null | grep -c $PKG)\"; "
+            "dumpsys package $PKG 2>/dev/null | grep -q 'WRITE_SECURE_SETTINGS: granted=true' && echo WSS=1 || echo WSS=0; "
+            "dumpsys deviceidle whitelist 2>/dev/null | grep -q $PKG && echo DOZE=1 || echo DOZE=0; "
             "echo \"BG=$(cmd appops get $PKG RUN_ANY_IN_BACKGROUND 2>/dev/null | tr '\\n' ' ')\"; "
             "echo \"ADB_TTL=$(settings get global adb_allowed_connection_time)\"; "
             "echo \"PHANTOM=$(settings get global settings_enable_monitor_phantom_procs)\"; "
-            "echo \"LOCK=$(timeout 2 locksettings get-disabled 2>/dev/null || echo unknown)\""
+            "echo \"LOCK=$(timeout 2 locksettings get-disabled 2>/dev/null </dev/null || echo unknown)\""
         )
-        res = subprocess.run(["adb", "-s", target, "shell", audit_cmd], capture_output=True, text=True, timeout=timeout_s)
+        res = subprocess.run(
+            ["adb", "-s", target, "shell", audit_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
         kv: dict[str, str] = {}
         for line in res.stdout.splitlines():
             if "=" in line:
