@@ -98,18 +98,31 @@ cp "${BUILD_DIR}/dex/classes.dex" "${BUILD_DIR}/apk/classes.dex"
 "${BUILD_TOOLS}/zipalign" -f 4 "${BUILD_DIR}/unsigned.apk" "${BUILD_DIR}/aligned.apk"
 
 echo "[6/6] Signing & verifying APK..."
-KEYSTORE="${KEYSTORE_PATH:-${HOME}/.android/debug.keystore}"
+if [[ -z "${KEYSTORE_PATH:-}" ]]; then
+  if [[ -f "${HOME}/.hermes/adb-tunnel-signing.keystore" ]]; then
+    KEYSTORE="${HOME}/.hermes/adb-tunnel-signing.keystore"
+  else
+    KEYSTORE="${HOME}/.android/debug.keystore"
+  fi
+else
+  KEYSTORE="${KEYSTORE_PATH}"
+fi
+KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
+KEY_PASS="${KEY_PASS:-${KEYSTORE_PASS}}"
+KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+
 if [[ ! -f "${KEYSTORE}" ]]; then
   mkdir -p "$(dirname "${KEYSTORE}")"
-  keytool -genkeypair -v -keystore "${KEYSTORE}" -storepass android \
-    -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+  keytool -genkeypair -v -keystore "${KEYSTORE}" -storepass "${KEYSTORE_PASS}" \
+    -alias "${KEY_ALIAS}" -keypass "${KEY_PASS}" -keyalg RSA -keysize 2048 \
     -validity 10000 -dname "CN=Hermes ADB Tunnel,O=Hermes,C=US"
+  chmod 600 "${KEYSTORE}"
 fi
 
 mkdir -p "$(dirname "${OUT_APK}")"
 "${BUILD_TOOLS}/apksigner" sign \
-  --ks "${KEYSTORE}" --ks-pass pass:android \
-  --key-pass pass:android --ks-key-alias androiddebugkey \
+  --ks "${KEYSTORE}" --ks-pass "pass:${KEYSTORE_PASS}" \
+  --key-pass "pass:${KEY_PASS}" --ks-key-alias "${KEY_ALIAS}" \
   --out "${OUT_APK}" "${BUILD_DIR}/aligned.apk"
 
 "${BUILD_TOOLS}/apksigner" verify "${OUT_APK}"

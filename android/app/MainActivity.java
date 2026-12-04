@@ -332,10 +332,36 @@ public class MainActivity extends Activity {
                     startRelayService();
                 } else {
                     Log.w("HermesAdbBootstrap", res.output);
-                    showWirelessPortDialog(res.output);
+                    if (isWirelessPairingRequiredError(res.output)) {
+                        showWirelessPairingRequiredDialog(res.output);
+                    } else {
+                        showWirelessPortDialog(res.output);
+                    }
                 }
             });
         }).start();
+    }
+
+    private static boolean isWirelessPairingRequiredError(String output) {
+        if (output == null) {
+            return false;
+        }
+        String lower = output.toLowerCase();
+        return lower.contains("wireless_pairing_required")
+                || lower.contains("unknown certificate")
+                || lower.contains("bad certificate")
+                || lower.contains("certificate required");
+    }
+
+    private void showWirelessPairingRequiredDialog(String error) {
+        new AlertDialog.Builder(this)
+                .setTitle("Wireless Debugging Pairing Required")
+                .setMessage("This device's Wireless Debugging rejected the app certificate (not paired yet).\n\n"
+                        + "Tap 'Pair Now (Step 2)' and enter the 6-digit pairing code from Developer Options -> Wireless debugging.\n\n"
+                        + error)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("Pair Now (Step 2)", (d, w) -> startWirelessPairing())
+                .show();
     }
 
     private void showWirelessPortDialog(String error) {

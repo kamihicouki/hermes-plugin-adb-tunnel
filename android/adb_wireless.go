@@ -478,10 +478,28 @@ func parsePortFromAddr(addr string) int {
 	return p
 }
 
-func probeLoopbackAdbTlsPort(connectAddr string, ident *wirelessIdentity) bool {
+func isWirelessCertRejectedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown certificate") ||
+		strings.Contains(msg, "bad certificate") ||
+		strings.Contains(msg, "certificate required") ||
+		strings.Contains(msg, "not paired yet")
+}
+
+func wirelessPairingRequiredError(cause error) error {
+	return fmt.Errorf(
+		"WIRELESS_PAIRING_REQUIRED: Wireless Debugging rejected this app's certificate (%v). Run Step 2 'Pair Wireless Debugging (Notification)' with the 6-digit pairing code first",
+		cause,
+	)
+}
+
+func probeLoopbackAdbTlsPort(connectAddr string, ident *wirelessIdentity) (matched bool, certRejected bool) {
 	rawConn, err := net.DialTimeout("tcp4", connectAddr, 150*time.Millisecond)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer rawConn.Close()
 	_ = rawConn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
@@ -492,18 +510,18 @@ func probeLoopbackAdbTlsPort(connectAddr string, ident *wirelessIdentity) bool {
 		arg1: adbMaxInboundPacket,
 		data: []byte("host::features=shell_v2,cmd\x00"),
 	}); err != nil {
-		return false
+		return false, false
 	}
 	pkt, err := readADBPacket(rawConn, true)
 	if err != nil || pkt.cmd != cmdSTLS {
-		return false
+		return false, false
 	}
 	if err := writeADBPacket(rawConn, adbPacket{
 		cmd:  cmdSTLS,
 		arg0: adbStlsVersion,
 		arg1: 0,
 	}); err != nil {
-		return false
+		return false, false
 	}
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		MinVersion:         tls.VersionTLS13,
@@ -514,10 +532,13 @@ func probeLoopbackAdbTlsPort(connectAddr string, ident *wirelessIdentity) bool {
 		},
 	})
 	if err := tlsConn.Handshake(); err != nil {
-		return false
+		return false, isWirelessCertRejectedError(err)
 	}
 	pkt, err = readADBPacket(tlsConn, true)
-	return err == nil && pkt.cmd == cmdCNXN
+	if err != nil {
+		return false, isWirelessCertRejectedError(err)
+	}
+	return pkt.cmd == cmdCNXN, false
 }
 
 // scanLocalWirelessAdbPort finds this device's active Wireless Debugging TLS port
@@ -534,6 +555,7 @@ func scanLocalWirelessAdbPort(ident *wirelessIdentity, minPort, maxPort, skipPor
 	}
 
 	var found atomic.Bool
+	var certRejected atomic.Bool
 	var foundAddr string
 	var mu sync.Mutex
 
@@ -564,7 +586,12 @@ func scanLocalWirelessAdbPort(ident *wirelessIdentity, minPort, maxPort, skipPor
 				if found.Load() {
 					return
 				}
-				if probeLoopbackAdbTlsPort(addr, ident) {
+				matched, rejected := probeLoopbackAdbTlsPort(addr, ident)
+				if rejected {
+					certRejected.Store(true)
+					continue
+				}
+				if matched {
 					mu.Lock()
 					if !found.Load() {
 						foundAddr = addr
@@ -588,6 +615,9 @@ func scanLocalWirelessAdbPort(ident *wirelessIdentity, minPort, maxPort, skipPor
 
 	if found.Load() && foundAddr != "" {
 		return foundAddr, nil
+	}
+	if certRejected.Load() {
+		return "", wirelessPairingRequiredError(errors.New("tls: unknown certificate"))
 	}
 	return "", fmt.Errorf("active Wireless Debugging port not found on 127.0.0.1:%d-%d", minPort, maxPort)
 }
@@ -657,6 +687,8 @@ func runWirelessBootstrap(
 		if shellOut, serr := runAdbShellCommandOverTLS(resolved, ident, script.String()); serr == nil {
 			out = shellOut
 			usedAddr = resolved
+		} else if isWirelessCertRejectedError(serr) {
+			return wirelessPairingRequiredError(serr)
 		} else {
 			lastErr = serr
 		}

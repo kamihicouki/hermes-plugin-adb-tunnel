@@ -174,6 +174,61 @@ func TestScanLocalWirelessAdbPortFindsMockServer(t *testing.T) {
 	}
 }
 
+func TestScanLocalWirelessAdbPortReportsCertRejection(t *testing.T) {
+	dir := t.TempDir()
+	clientIdentity, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "client.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverIdentity, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "server.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	adbPort := listener.Addr().(*net.TCPAddr).Port
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				if _, err := readADBPacket(c, true); err != nil {
+					return
+				}
+				if err := writeADBPacket(c, adbPacket{cmd: cmdSTLS, arg0: adbStlsVersion}); err != nil {
+					return
+				}
+				if _, err := readADBPacket(c, true); err != nil {
+					return
+				}
+				tlsSrv := tls.Server(c, &tls.Config{
+					MinVersion:   tls.VersionTLS13,
+					Certificates: []tls.Certificate{serverIdentity.tlsCert},
+					ClientAuth:   tls.RequireAndVerifyClientCert,
+					ClientCAs:    x509.NewCertPool(), // Reject any untrusted client cert with unknown certificate
+				})
+				_ = tlsSrv.Handshake()
+			}(conn)
+		}
+	}()
+
+	_, err = scanLocalWirelessAdbPort(clientIdentity, adbPort, adbPort, 0)
+	if err == nil {
+		t.Fatal("expected WIRELESS_PAIRING_REQUIRED error, got nil")
+	}
+	if !strings.Contains(err.Error(), "WIRELESS_PAIRING_REQUIRED") {
+		t.Fatalf("expected WIRELESS_PAIRING_REQUIRED in error, got: %v", err)
+	}
+}
+
 func TestEncodeAndParseAndroidRSAPublicKey(t *testing.T) {
 	dir := t.TempDir()
 	ident, err := loadOrCreateWirelessIdentity(filepath.Join(dir, "wireless.pem"))

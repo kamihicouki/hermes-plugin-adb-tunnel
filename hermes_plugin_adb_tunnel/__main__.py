@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 import signal
 
@@ -88,9 +89,12 @@ def main(argv: list[str] | None = None) -> int:
         public_base_url=args.public_base_url or str(rt.get("public_base_url", "") or ""),
         apk_path=args.apk_path,
         enroll_mode=args.enroll_mode,
-        cf_access_client_id=args.cf_access_client_id,
-        cf_access_client_secret=args.cf_access_client_secret,
-        require_cf_service_token=bool(args.require_cf_service_token),
+        cf_access_client_id=args.cf_access_client_id or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_ID", "").strip(),
+        cf_access_client_secret=args.cf_access_client_secret or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_SECRET", "").strip(),
+        require_cf_service_token=bool(
+            args.require_cf_service_token
+            or os.environ.get("HERMES_ADB_REQUIRE_CF_SERVICE_TOKEN", "").strip().lower() in ("1", "true", "yes")
+        ),
         port_range_start=args.port_range_start,
         port_range_end=args.port_range_end,
         keepalive_interval=args.keepalive_interval,

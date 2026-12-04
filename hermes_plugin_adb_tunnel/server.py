@@ -1215,6 +1215,16 @@ class AdbTunnelServer:
                         await asyncio.wait_for(proc.wait(), timeout=timeout)
                     except asyncio.TimeoutError:
                         proc.kill()
+                slot = self._slots.get(device_id)
+                if slot is not None and (slot.last_health is None or not slot.device.model):
+                    health = await asyncio.to_thread(probe_device_adb_health, port)
+                    slot.last_health = health
+                    model = str(health.get("model") or "").strip()
+                    if model:
+                        self.store.touch_device(device_id, model=model)
+                        updated = self.store.get_by_id(device_id)
+                        if updated is not None:
+                            slot.device = updated
             except asyncio.CancelledError:
                 return
             except Exception:
