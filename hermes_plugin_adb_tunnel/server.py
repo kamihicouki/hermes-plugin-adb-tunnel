@@ -952,6 +952,11 @@ class AdbTunnelServer:
             "expires_at": int(expires_at),
             "ttl_seconds": ttl_seconds,
             "pairing_uri": uri,
+            "headless_usb_command": (
+                f"hermes-adb-tunnel provision-usb --label {label or 'android'} --enroll-url {enroll_url}"
+                if enroll_url
+                else f"hermes-adb-tunnel provision-usb --label {label or 'android'} --pair-uri '{uri}'"
+            ),
             "qr_svg": render_qr_svg(qr_target),
             "qr_terminal": render_qr_terminal(qr_target),
             "qr_png_path": str(qr_png_path),

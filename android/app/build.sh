@@ -78,6 +78,8 @@ javac --release 17 -cp "${CP}" -d "${BUILD_DIR}/classes" \
   "${SCRIPT_DIR}/Provision.java" \
   "${SCRIPT_DIR}/WirelessAdbPairingService.java" \
   "${SCRIPT_DIR}/BootReceiver.java" \
+  "${SCRIPT_DIR}/BootRetryJobService.java" \
+  "${SCRIPT_DIR}/ProvisionReceiver.java" \
   "${SCRIPT_DIR}/RelayService.java" \
   "${SCRIPT_DIR}/QrScanActivity.java" \
   "${SCRIPT_DIR}/MainActivity.java"

@@ -124,6 +124,7 @@ public class RelayService extends Service {
         }
 
         running = true;
+        BootRetryJobService.cancel(this);
         startForegroundWithNotification("Starting tunnel to " + cfg.endpoint);
         startSupervisor();
         return START_STICKY;
