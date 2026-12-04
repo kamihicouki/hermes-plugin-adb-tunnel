@@ -19,6 +19,7 @@ from .control import (
     refresh_local_adbd_daemon,
 )
 from .plugin import _detect_default_endpoint
+from .provision_usb import provision_usb_device
 from .server import AdbTunnelServer
 
 
@@ -66,6 +67,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--apply", action="store_true", help="Apply unattended settings to reachable devices")
     p_upd = sub.add_parser("update-all", help="Rolling update shared APK across paired online devices")
     p_upd.add_argument("--label", default="", help="Optional device label or device_id filter")
+    p_usb = sub.add_parser(
+        "provision-usb",
+        help="Headless USB/ADB one-command setup for camera-less, non-root, or rooted Android 11+ devices",
+    )
+    p_usb.add_argument("--serial", default="", help="ADB device serial (auto-selected if only one device attached)")
+    p_usb.add_argument("--label", default="", help="Friendly device label (defaults to device model)")
+    p_usb.add_argument("--mode", choices=["auto", "local-adbd", "system-tcp"], default="auto")
+    p_usb.add_argument("--keepalive", type=int, default=75, help="Client SSH keepalive seconds (default 75)")
+    p_usb.add_argument("--apk", default="", help="Optional path to APK to install/upgrade")
+    p_usb.add_argument("--pair-uri", default="", help="Optional explicit hermes-adb://pair?... URI")
+    p_usb.add_argument("--enroll-url", default="", help="Optional explicit https://.../adb-tunnel/enroll/... URL")
+    p_usb.add_argument("--ssh-host", default="", help="Optional remote Hermes SSH host (e.g. hermes-host)")
+    p_usb.add_argument("--remote-state-dir", default="~/.hermes/state/adb-tunnel")
+    p_usb.add_argument("--remote-plugin-dir", default="~/.hermes/plugins/adb-tunnel")
+    p_usb.add_argument("--remote-python", default="~/.hermes/state/adb-tunnel/venv/bin/python")
+    p_usb.add_argument("--adb-bin", default="adb")
+    p_usb.add_argument("--verify-timeout", type=int, default=40)
     return p
 
 
@@ -262,6 +280,26 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps({"ok": all_ok, "expected_sha256": expected_sha, "results": results}, ensure_ascii=False, indent=2))
         return 0 if all_ok else 1
+
+    if args.command == "provision-usb":
+        result = provision_usb_device(
+            cfg,
+            serial=args.serial,
+            label=args.label,
+            mode=args.mode,
+            keepalive_sec=args.keepalive,
+            apk_path=args.apk,
+            pair_uri=args.pair_uri,
+            enroll_url=args.enroll_url,
+            ssh_host=args.ssh_host,
+            remote_state_dir=args.remote_state_dir,
+            remote_plugin_dir=args.remote_plugin_dir,
+            remote_python=args.remote_python,
+            adb_bin=args.adb_bin,
+            verify_timeout_s=args.verify_timeout,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
 
     return 1
 

@@ -34,8 +34,11 @@ public class BootReceiver extends BroadcastReceiver {
             } else {
                 context.startService(svc);
             }
+            // Schedule a low-cost JobScheduler safety check in case network was not ready at boot.
+            BootRetryJobService.schedule(context, 45_000L);
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to start RelayService on " + action, t);
+            Log.e(TAG, "Immediate startForegroundService failed on " + action + "; scheduling JobScheduler retry", t);
+            BootRetryJobService.schedule(context, 15_000L);
         }
     }
 }

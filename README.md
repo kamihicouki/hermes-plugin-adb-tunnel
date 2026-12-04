@@ -35,6 +35,13 @@ python -m hermes_plugin_adb_tunnel \
 hermes adb-tunnel pair --label my-device
 ```
 
+### Headless / Camera-less USB Provisioning (Non-root & Rooted Android 11+)
+
+```bash
+# Auto-detects non-root local-adbd vs rooted system-tcp (e.g. SCR01), installs APK, configures low-power settings, and verifies via doctor:
+hermes-adb-tunnel provision-usb --label scr01 --ssh-host hermes-host
+```
+
 ### Connect ADB on Host
 
 ```bash

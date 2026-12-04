@@ -232,6 +232,7 @@ def _render_enroll_page(
     remaining_seconds: int,
     apk_available: bool,
     mode: str,
+    enroll_url: str = "",
 ) -> bytes:
     esc_apk = html.escape(apk_href, quote=True)
     esc_uri = html.escape(pairing_uri, quote=True)
@@ -240,6 +241,12 @@ def _render_enroll_page(
     esc_ep = html.escape(endpoint)
     esc_mode = html.escape(mode)
     mins = max(1, (remaining_seconds + 59) // 60)
+    cli_label = (label or "android").strip() or "android"
+    if enroll_url:
+        usb_cmd = f"hermes-adb-tunnel provision-usb --label {cli_label} --enroll-url {enroll_url}"
+    else:
+        usb_cmd = f"hermes-adb-tunnel provision-usb --label {cli_label} --pair-uri '{pairing_uri}'"
+    esc_usb_cmd = html.escape(usb_cmd, quote=True)
 
     step1_block = (
         f'<a class="btn btn-primary" href="{esc_apk}" id="dl-btn">'
@@ -286,6 +293,19 @@ def _render_enroll_page(
     .warn {{ background: #451a03; border: 1px solid #92400e; color: #fde68a; padding: 12px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; }}
     ol {{ padding-left: 20px; margin: 8px 0 0; font-size: 13px; color: #cbd5e1; }}
     li {{ margin-bottom: 6px; }}
+    .tabs {{ display: flex; gap: 8px; margin-bottom: 14px; }}
+    .tab {{
+      flex: 1; padding: 10px 8px; border-radius: 10px; border: 1px solid #334155;
+      background: #11151d; color: #94a3b8; font-size: 13px; font-weight: 600; cursor: pointer;
+    }}
+    .tab.active {{ background: #1e293b; color: #5eead4; border-color: #14b8a6; }}
+    .panel {{ display: none; }}
+    .panel.active {{ display: block; }}
+    .cmd-box {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; background: #0b0e14; border: 1px solid #334155;
+      border-radius: 8px; padding: 12px; word-break: break-all; color: #93c5fd; margin-bottom: 12px;
+    }}
     .toast {{ font-size: 12px; color: #5eead4; min-height: 18px; text-align: center; }}
   </style>
 </head>
@@ -298,35 +318,60 @@ def _render_enroll_page(
         Endpoint: {esc_ep}<br>
         Host Key: {esc_fp}
       </div>
-      {step1_block}
-      <a class="btn btn-secondary" href="{esc_uri}" id="pair-btn">2. アプリを開いてワンタップ接続</a>
-      <button class="btn btn-outline" type="button" id="copy-btn" data-uri="{esc_uri}">ペアリング URI をコピー (予備)</button>
+      <div class="tabs">
+        <button class="tab active" type="button" data-tab="qr">スマホ / QR・ブラウザ</button>
+        <button class="tab" type="button" data-tab="headless">カメラなし / 無人モード (USB)</button>
+      </div>
+      <div class="panel active" id="panel-qr">
+        {step1_block}
+        <a class="btn btn-secondary" href="{esc_uri}" id="pair-btn">2. アプリを開いてワンタップ接続</a>
+        <button class="btn btn-outline" type="button" id="copy-btn" data-uri="{esc_uri}">ペアリング URI をコピー (予備)</button>
+      </div>
+      <div class="panel" id="panel-headless">
+        <div class="sub">カメラ非搭載端末（SCR01・STB・組み込み Android 11+）は、USB デバッグ接続した PC から 1 コマンドで無人登録できます（非 root / root 両対応）。</div>
+        <div class="cmd-box" id="usb-cmd">{esc_usb_cmd}</div>
+        <button class="btn btn-primary" type="button" id="copy-usb-btn" data-cmd="{esc_usb_cmd}">無人登録コマンドをコピー</button>
+        <button class="btn btn-outline" type="button" id="copy-uri-headless" data-uri="{esc_uri}">アプリ貼り付け用 URI をコピー</button>
+      </div>
       <div class="toast" id="msg"></div>
     </div>
     <div class="card">
-      <strong>初回セットアップ手順 (Shizuku 不要)</strong>
+      <strong>初回セットアップ手順 (Android 11+ / Shizuku 不要)</strong>
       <ol>
-        <li>未導入の場合は上の「1. APK をダウンロード」からアプリをインストールします。</li>
-        <li>「2. アプリを開いてワンタップ接続」をタップし、ホスト鍵を確認して承認します。</li>
-        <li>Android の「開発者向けオプション → ワイヤレスデバッグ」を有効化し、アプリの通知から6桁コードを入力するとローカルADBが自動起動します。</li>
+        <li><strong>通常端末:</strong> 「1. APK をダウンロード」→「2. ワンタップ接続」→ ワイヤレスデバッグの6桁コードを通知から入力します。</li>
+        <li><strong>カメラなし / 無人モード:</strong> 端末を PC に USB デバッグ接続し、上の <code>provision-usb</code> コマンドを実行します（APK 導入・省電力設定・ペアリング・疎通確認まで自動完了）。</li>
       </ol>
     </div>
   </div>
   <script>
     (function() {{
       var copyBtn = document.getElementById("copy-btn");
+      var copyUsbBtn = document.getElementById("copy-usb-btn");
+      var copyUriHeadless = document.getElementById("copy-uri-headless");
       var dlBtn = document.getElementById("dl-btn");
       var msg = document.getElementById("msg");
       var uri = copyBtn ? copyBtn.getAttribute("data-uri") : "";
-      function copyUri(silent) {{
-        if (navigator.clipboard && navigator.clipboard.writeText && uri) {{
-          navigator.clipboard.writeText(uri).then(function() {{
-            if (!silent && msg) msg.textContent = "ペアリング URI をコピーしました";
+      var usbCmd = copyUsbBtn ? copyUsbBtn.getAttribute("data-cmd") : "";
+      function copyText(text, label, silent) {{
+        if (navigator.clipboard && navigator.clipboard.writeText && text) {{
+          navigator.clipboard.writeText(text).then(function() {{
+            if (!silent && msg) msg.textContent = label + "をコピーしました";
           }}).catch(function() {{}});
         }}
       }}
-      if (copyBtn) copyBtn.addEventListener("click", function() {{ copyUri(false); }});
-      if (dlBtn) dlBtn.addEventListener("click", function() {{ copyUri(true); }});
+      if (copyBtn) copyBtn.addEventListener("click", function() {{ copyText(uri, "ペアリング URI ", false); }});
+      if (copyUriHeadless) copyUriHeadless.addEventListener("click", function() {{ copyText(uri, "ペアリング URI ", false); }});
+      if (copyUsbBtn) copyUsbBtn.addEventListener("click", function() {{ copyText(usbCmd, "無人登録コマンド", false); }});
+      if (dlBtn) dlBtn.addEventListener("click", function() {{ copyText(uri, "ペアリング URI ", true); }});
+      var tabs = document.querySelectorAll(".tab");
+      tabs.forEach(function(btn) {{
+        btn.addEventListener("click", function() {{
+          var target = btn.getAttribute("data-tab");
+          tabs.forEach(function(b) {{ b.classList.toggle("active", b === btn); }});
+          document.getElementById("panel-qr").classList.toggle("active", target === "qr");
+          document.getElementById("panel-headless").classList.toggle("active", target === "headless");
+        }});
+      }});
     }})();
   </script>
 </body>
@@ -572,6 +617,8 @@ class HttpWsEnrollmentProtocol(asyncio.Protocol):
 
                 apk_prefix = "/adb-tunnel" if path.startswith("/adb-tunnel/") else ""
                 apk_href = f"{apk_prefix}/enroll/{token}/app.apk" + ("?mode=dynamic" if mode == "dynamic" else "")
+                base_url = self._server.config.resolved_public_base_url()
+                enroll_url = f"{base_url}/adb-tunnel/enroll/{token}" if base_url else ""
                 body = _render_enroll_page(
                     apk_href=apk_href,
                     pairing_uri=uri,
@@ -581,6 +628,7 @@ class HttpWsEnrollmentProtocol(asyncio.Protocol):
                     remaining_seconds=int(meta["remaining_seconds"]),
                     apk_available=self._server.config.resolved_apk_path() is not None,
                     mode=mode,
+                    enroll_url=enroll_url,
                 )
                 self._send_simple_response(
                     200,

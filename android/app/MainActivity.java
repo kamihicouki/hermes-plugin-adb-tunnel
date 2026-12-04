@@ -103,8 +103,23 @@ public class MainActivity extends Activity {
         cfgLp.bottomMargin = 24;
         root.addView(configView, cfgLp);
 
-        Button scanBtn = makeButton("1. Scan 1-QR / Pairing QR", v -> launchQrScanner());
-        root.addView(scanBtn);
+        boolean hasCamera = getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY);
+        if (hasCamera) {
+            Button scanBtn = makeButton("1. Scan 1-QR / Pairing QR", v -> launchQrScanner());
+            root.addView(scanBtn);
+        } else {
+            TextView headlessBanner = new TextView(this);
+            headlessBanner.setText("No Camera Detected — Headless / URI Mode\n"
+                    + "Paste Enroll URL or Pairing URI below, or run `hermes-adb-tunnel provision-usb` from PC over USB.");
+            headlessBanner.setTextColor(0xFFFFE082);
+            headlessBanner.setTextSize(12.5f);
+            headlessBanner.setBackgroundColor(0xFF2B2416);
+            headlessBanner.setPadding(24, 18, 24, 18);
+            LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hbLp.bottomMargin = 8;
+            root.addView(headlessBanner, hbLp);
+        }
 
         uriInput = new EditText(this);
         uriInput.setHint("hermes-adb://pair?... or https://.../adb-tunnel/enroll/...");
@@ -494,6 +509,7 @@ public class MainActivity extends Activity {
                             + "Device ID:       " + cfg.deviceId + "\n"
                             + "Loopback Port:   127.0.0.1:" + cfg.assignedPort + "\n"
                             + "Target ADB:      " + targetAddr + "\n"
+                            + "Keepalive:       " + (cfg.keepaliveSeconds > 0 ? (cfg.keepaliveSeconds + "s") : "75s (auto)") + "\n"
                             + "Host Pin:        " + cfg.hostFingerprint
             );
         }
