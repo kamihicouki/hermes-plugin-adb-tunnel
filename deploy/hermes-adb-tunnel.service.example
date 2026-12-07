@@ -1,0 +1,27 @@
+# Example systemd unit for standalone hermes-plugin-adb-tunnel
+# Replace <USER> and paths with your environment before installing to /etc/systemd/system/.
+
+[Unit]
+Description=Hermes Reverse SSH ADB Tunnel Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=/home/<USER>/.hermes/plugins/adb-tunnel
+EnvironmentFile=-/home/<USER>/.hermes/state/adb-tunnel/.env
+ExecStart=/home/<USER>/.hermes/state/adb-tunnel/venv/bin/python -m hermes_plugin_adb_tunnel \
+  --listen-host 127.0.0.1 \
+  --listen-port 2222 \
+  --http-listen-host 127.0.0.1 \
+  --http-listen-port 15400 \
+  --public-endpoint wss://hermes.example.com/adb-tunnel/ws \
+  --public-base-url https://hermes.example.com \
+  --apk-path /home/<USER>/.hermes/state/adb-tunnel/app.apk \
+  serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

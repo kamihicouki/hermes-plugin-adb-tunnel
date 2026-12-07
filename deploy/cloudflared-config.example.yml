@@ -1,0 +1,11 @@
+# Example Cloudflare Tunnel (cloudflared) ingress configuration
+# Replace YOUR_TUNNEL_UUID and hermes.example.com with your own values.
+
+tunnel: YOUR_TUNNEL_UUID
+credentials-file: /etc/cloudflared/YOUR_TUNNEL_UUID.json
+
+ingress:
+  - hostname: hermes.example.com
+    path: ^/adb-tunnel(/.*)?$
+    service: http://127.0.0.1:15400
+  - service: http_status:404

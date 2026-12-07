@@ -168,6 +168,20 @@ def build_headless_provision_shell_command(
     return f"({bcast}) | grep -q 'Broadcast completed' || su -c {shlex.quote(svc)}"
 
 
+def _quote_remote_path(path: str) -> str:
+    """Quotes a remote POSIX path while allowing leading ~/ or $HOME/ expansion."""
+    stripped = path.strip()
+    if stripped in ("~", "$HOME"):
+        return '"$HOME"'
+    if stripped.startswith("~/"):
+        rest = stripped[2:]
+        return f'"$HOME"/{shlex.quote(rest)}' if rest else '"$HOME"'
+    if stripped.startswith("$HOME/"):
+        rest = stripped[6:]
+        return f'"$HOME"/{shlex.quote(rest)}' if rest else '"$HOME"'
+    return shlex.quote(stripped)
+
+
 def _resolve_pair_input_and_adb_pubkey(
     cfg: TunnelConfig,
     *,
@@ -186,8 +200,8 @@ def _resolve_pair_input_and_adb_pubkey(
     if ssh_host.strip():
         if not chosen_input:
             rcmd = (
-                f"PYTHONPATH={shlex.quote(remote_plugin_dir)} {shlex.quote(remote_python)} "
-                f"-m hermes_plugin_adb_tunnel --state-dir {shlex.quote(remote_state_dir)} "
+                f"PYTHONPATH={_quote_remote_path(remote_plugin_dir)} {_quote_remote_path(remote_python)} "
+                f"-m hermes_plugin_adb_tunnel --state-dir {_quote_remote_path(remote_state_dir)} "
                 f"pair --label {shlex.quote(label)} --json"
             )
             res = _run(["ssh", ssh_host.strip(), rcmd], timeout=20.0)
@@ -223,9 +237,9 @@ def provision_usb_device(
     pair_uri: str = "",
     enroll_url: str = "",
     ssh_host: str = "",
-    remote_state_dir: str = "/home/ubuntu/.hermes/state/adb-tunnel",
-    remote_plugin_dir: str = "/home/ubuntu/.hermes/plugins/adb-tunnel",
-    remote_python: str = "/home/ubuntu/.hermes/state/adb-tunnel/venv/bin/python",
+    remote_state_dir: str = "~/.hermes/state/adb-tunnel",
+    remote_plugin_dir: str = "~/.hermes/plugins/adb-tunnel",
+    remote_python: str = "~/.hermes/state/adb-tunnel/venv/bin/python",
     adb_bin: str = "adb",
     verify_timeout_s: int = 40,
 ) -> dict[str, Any]:
@@ -357,8 +371,8 @@ def provision_usb_device(
         time.sleep(2.5)
         if ssh_host.strip():
             dcmd = (
-                f"PYTHONPATH={shlex.quote(remote_plugin_dir)} {shlex.quote(remote_python)} "
-                f"-m hermes_plugin_adb_tunnel --state-dir {shlex.quote(remote_state_dir)} "
+                f"PYTHONPATH={_quote_remote_path(remote_plugin_dir)} {_quote_remote_path(remote_python)} "
+                f"-m hermes_plugin_adb_tunnel --state-dir {_quote_remote_path(remote_state_dir)} "
                 f"doctor --label {shlex.quote(eff_label)} --apply"
             )
             dres = _run(["ssh", ssh_host.strip(), dcmd], timeout=25.0)

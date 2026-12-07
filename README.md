@@ -39,8 +39,12 @@ hermes adb-tunnel pair --label my-device
 
 ```bash
 # Auto-detects non-root local-adbd vs rooted system-tcp (e.g. SCR01), installs APK, configures low-power settings, and verifies via doctor:
-hermes-adb-tunnel provision-usb --label scr01 --ssh-host worker-v3-ubuntu
+hermes-adb-tunnel provision-usb --label scr01 --ssh-host hermes-host
 ```
+
+### Deployment Templates & Environment Variables
+
+See `.env.example` for Cloudflare Access / public endpoint environment variables, and `deploy/` for systemd (`hermes-adb-tunnel.service.example`) and Cloudflare Tunnel (`cloudflared-config.example.yml`) templates.
 
 ### Connect ADB on Host
 

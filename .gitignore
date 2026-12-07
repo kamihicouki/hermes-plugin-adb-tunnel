@@ -10,3 +10,11 @@ build/
 *.jks
 .DS_Store
 state/
+logs/
+*.jsonl
+*.bak*
+.env
+.env.*
+!.env.example
+*token*.json
+*client_secret*.json

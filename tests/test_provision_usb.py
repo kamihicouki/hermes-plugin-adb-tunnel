@@ -5,6 +5,7 @@ import unittest
 
 from hermes_plugin_adb_tunnel.http_ws import _render_enroll_page
 from hermes_plugin_adb_tunnel.provision_usb import (
+    _quote_remote_path,
     build_headless_provision_shell_command,
     choose_provision_mode,
     local_adbd_port_for_package,
@@ -30,7 +31,7 @@ class ProvisionUsbTests(unittest.TestCase):
         self.assertEqual(choose_provision_mode("system-tcp", pixel_nonroot), "system-tcp")
 
     def test_build_headless_provision_shell_command_quotes_ampersands(self) -> None:
-        uri = "hermes-adb://pair?ep=wss%3A%2F%2Fhermes.solutus.jp%2Fadb-tunnel%2Fws&hk=abc&tk=secret123"
+        uri = "hermes-adb://pair?ep=wss%3A%2F%2Fhermes.example.com%2Fadb-tunnel%2Fws&hk=abc&tk=secret123"
         cmd_nonroot = build_headless_provision_shell_command(
             pkg="main.hermes.adbtunnel",
             pair_input=uri,
@@ -72,6 +73,13 @@ class ProvisionUsbTests(unittest.TestCase):
         self.assertIn("panel-headless", body)
         self.assertIn("再起動後もローカル ADB を永続維持するための重要ポイント", body)
         self.assertIn("このネットワークでは常に許可する", body)
+
+    def test_quote_remote_path_preserves_home_expansion(self) -> None:
+        self.assertEqual(_quote_remote_path("~"), '"$HOME"')
+        self.assertEqual(_quote_remote_path("$HOME"), '"$HOME"')
+        self.assertEqual(_quote_remote_path("~/.hermes/state/adb-tunnel"), '"$HOME"/.hermes/state/adb-tunnel')
+        self.assertEqual(_quote_remote_path("$HOME/.hermes/plugins/adb tunnel"), '"$HOME"/\'.hermes/plugins/adb tunnel\'')
+        self.assertEqual(_quote_remote_path("/opt/hermes/state"), "/opt/hermes/state")
 
 
 if __name__ == "__main__":

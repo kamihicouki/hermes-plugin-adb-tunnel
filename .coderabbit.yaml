@@ -20,5 +20,8 @@ reviews:
     - path: "android/**/*"
       instructions: |
         非root AndroidのShizuku権限境界、ピン留めホスト鍵検証、LTE省電力（keepalive・バックオフ・WakeLock非乱用）、および機微情報のログ非出力を重点的にレビューしてください。
+    - path: "**/*"
+      instructions: |
+        実ドメイン、個人メールアドレス、SSHホスト名、機密トークン（Cloudflare Access・OAuth・APIキー）、個人環境の絶対パスが残っていないか厳格にチェックしてください。
 chat:
   auto_reply: true
