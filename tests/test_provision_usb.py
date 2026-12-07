@@ -1,8 +1,12 @@
 """Unit tests for headless USB provisioning, camera-less enroll page, and mode selection."""
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
+from hermes_plugin_adb_tunnel.__main__ import main as cli_main
 from hermes_plugin_adb_tunnel.http_ws import _render_enroll_page
 from hermes_plugin_adb_tunnel.provision_usb import (
     _quote_remote_path,
@@ -80,6 +84,38 @@ class ProvisionUsbTests(unittest.TestCase):
         self.assertEqual(_quote_remote_path("~/.hermes/state/adb-tunnel"), '"$HOME"/.hermes/state/adb-tunnel')
         self.assertEqual(_quote_remote_path("$HOME/.hermes/plugins/adb tunnel"), '"$HOME"/\'.hermes/plugins/adb tunnel\'')
         self.assertEqual(_quote_remote_path("/opt/hermes/state"), "/opt/hermes/state")
+
+    def test_cli_reads_public_endpoint_and_base_url_from_env(self) -> None:
+        captured: dict[str, str] = {}
+
+        class _FakeServer:
+            def __init__(self, cfg) -> None:  # type: ignore[no-untyped-def]
+                captured["public_endpoint"] = cfg.public_endpoint
+                captured["public_base_url"] = cfg.public_base_url
+                captured["cf_id"] = cfg.cf_access_client_id
+                captured["cf_secret"] = cfg.cf_access_client_secret
+
+            def status_snapshot(self, label: str = "") -> dict[str, object]:
+                return {"devices": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HERMES_ADB_PUBLIC_ENDPOINT": "wss://hermes.example.com/adb-tunnel/ws",
+                "HERMES_ADB_PUBLIC_BASE_URL": "https://hermes.example.com",
+                "HERMES_ADB_CF_ACCESS_CLIENT_ID": "test-id",
+                "HERMES_ADB_CF_ACCESS_CLIENT_SECRET": "test-secret",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch("hermes_plugin_adb_tunnel.__main__.AdbTunnelServer", _FakeServer),
+                patch("hermes_plugin_adb_tunnel.__main__.query_control_socket", return_value=None),
+            ):
+                rc = cli_main(["--state-dir", tmp, "list"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["public_endpoint"], "wss://hermes.example.com/adb-tunnel/ws")
+        self.assertEqual(captured["public_base_url"], "https://hermes.example.com")
+        self.assertEqual(captured["cf_id"], "test-id")
+        self.assertEqual(captured["cf_secret"], "test-secret")
 
 
 if __name__ == "__main__":

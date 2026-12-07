@@ -115,8 +115,16 @@ def main(argv: list[str] | None = None) -> int:
         listen_port=args.listen_port,
         http_listen_host=args.http_listen_host,
         http_listen_port=args.http_listen_port,
-        public_endpoint=args.public_endpoint or str(rt.get("public_endpoint", "") or ""),
-        public_base_url=args.public_base_url or str(rt.get("public_base_url", "") or ""),
+        public_endpoint=(
+            args.public_endpoint
+            or os.environ.get("HERMES_ADB_PUBLIC_ENDPOINT", "").strip()
+            or str(rt.get("public_endpoint", "") or "")
+        ),
+        public_base_url=(
+            args.public_base_url
+            or os.environ.get("HERMES_ADB_PUBLIC_BASE_URL", "").strip()
+            or str(rt.get("public_base_url", "") or "")
+        ),
         apk_path=args.apk_path,
         enroll_mode=args.enroll_mode,
         cf_access_client_id=args.cf_access_client_id or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_ID", "").strip(),
