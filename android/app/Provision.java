@@ -4,6 +4,9 @@
 package dev.hermes.adbtunnel;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.util.Log;
@@ -164,6 +167,19 @@ public final class Provision {
 
     public static boolean hasWirelessIdentity(Context ctx) {
         return wirelessKeyFile(ctx).isFile();
+    }
+
+    public static boolean isWifiConnected(Context ctx) {
+        ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return false;
+        }
+        Network active = cm.getActiveNetwork();
+        if (active == null) {
+            return false;
+        }
+        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
     }
 
     public static Config loadConfig(Context ctx) {
@@ -449,7 +465,8 @@ public final class Provision {
             if (discovered != null) {
                 target = discovered;
             } else if (savedPort > 0) {
-                target = "127.0.0.1:" + savedPort;
+                // Prioritize current getprop service.adb.tls.port before stale pre-reboot savedPort.
+                target = "auto,127.0.0.1:" + savedPort;
             }
         }
         List<String> args = new ArrayList<>();

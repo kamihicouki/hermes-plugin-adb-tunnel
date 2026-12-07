@@ -53,6 +53,7 @@ public class RelayService extends Service {
     public static final String EXTRA_KEEPALIVE_SEC = "keepalive_sec";
 
     private static volatile String currentStatus = "Stopped";
+    private static volatile String lastLocalAdbdError = "";
     private static volatile boolean running = false;
 
     private final AtomicBoolean networkReady = new AtomicBoolean(false);
@@ -72,6 +73,10 @@ public class RelayService extends Service {
 
     public static boolean isRunning() {
         return running;
+    }
+
+    public static String getLastLocalAdbdError() {
+        return lastLocalAdbdError;
     }
 
     @Override
@@ -166,6 +171,14 @@ public class RelayService extends Service {
             }
 
             @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !isLocalAdbdReachable()) {
+                    Log.i(TAG, "Wi-Fi transport active while Local ADBD is down; waking auto-recovery watchdog");
+                    wakeLocalAdbdWatchdog();
+                }
+            }
+
+            @Override
             public void onLost(Network network) {
                 Network cur = connectivityManager.getActiveNetwork();
                 boolean hasNet = false;
@@ -236,8 +249,23 @@ public class RelayService extends Service {
      * If WRITE_SECURE_SETTINGS was granted during initial bootstrap and Wi-Fi is active,
      * automatically enables adb_wifi_enabled after reboot or daemon stop and launches -local-adbd via A_STLS.
      */
+    private static boolean isPairingRequiredOutput(String output) {
+        if (output == null) {
+            return false;
+        }
+        String lower = output.toLowerCase();
+        return lower.contains("wireless_pairing_required")
+                || lower.contains("unknown certificate")
+                || lower.contains("bad certificate")
+                || lower.contains("certificate required");
+    }
+
     private boolean ensureLocalAdbd() {
         if (isLocalAdbdReachable()) {
+            if (!lastLocalAdbdError.isEmpty()) {
+                lastLocalAdbdError = "";
+                notifyStatusChanged();
+            }
             return true;
         }
         if (!bootstrapInProgress.compareAndSet(false, true)) {
@@ -245,21 +273,28 @@ public class RelayService extends Service {
         }
         try {
             if (Provision.pingLocalAdbd(this, localAdbdAddr)) {
+                lastLocalAdbdError = "";
+                notifyStatusChanged();
                 return true;
             }
             if (!Provision.hasWirelessIdentity(this)) {
                 Log.i(TAG, "Local ADBD not running and wireless identity not paired yet");
+                lastLocalAdbdError = "Wireless Debugging 未ペアリング（再起動後の自動復旧には Step 2 が必要）";
+                notifyStatusChanged();
                 return false;
             }
+            boolean hasSecureSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean wifiConnected = isWifiConnected();
             try {
-                if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED) {
+                if (hasSecureSettings) {
                     Settings.Global.putLong(getContentResolver(), "adb_allowed_connection_time", 0L);
-                    if (isWifiConnected()) {
+                    if (wifiConnected) {
                         int enabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
                         if (enabled == 0) {
                             Log.i(TAG, "Enabling adb_wifi_enabled via WRITE_SECURE_SETTINGS for auto-recovery");
                             Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
-                            sleepQuietly(1500);
+                            sleepQuietly(2000);
                         }
                     }
                 }
@@ -270,12 +305,58 @@ public class RelayService extends Service {
             Provision.ExecResult res = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
             if (res.ok) {
                 Log.i(TAG, "Local UID 2000 ADBD bootstrapped at " + localAdbdAddr);
+                lastLocalAdbdError = "";
                 notifyStatusChanged();
                 return true;
-            } else {
-                Log.w(TAG, "Local ADBD auto-bootstrap pending: " + res.output);
-                return false;
             }
+
+            // On some Android 11+ builds, adb_wifi_enabled stays 1 in Settings DB across reboot
+            // while adbd TLS is not listening yet. Toggle 0 -> 1 once and retry bootstrap.
+            boolean osRejectedAutoEnable = false;
+            if (!isPairingRequiredOutput(res.output) && hasSecureSettings && wifiConnected) {
+                try {
+                    Log.i(TAG, "Retoggling adb_wifi_enabled (0 -> 1) to wake Wireless Debugging TLS listener");
+                    Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 0);
+                    sleepQuietly(800);
+                    Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 1);
+                    sleepQuietly(2500);
+                    int verifyEnabled = Settings.Global.getInt(getContentResolver(), "adb_wifi_enabled", 0);
+                    if (verifyEnabled == 0) {
+                        osRejectedAutoEnable = true;
+                        Log.w(TAG, "adb_wifi_enabled was immediately reset to 0 by OS (untrusted Wi-Fi network?)");
+                    } else {
+                        Provision.ExecResult retryRes = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
+                        if (retryRes.ok) {
+                            Log.i(TAG, "Local UID 2000 ADBD bootstrapped after adb_wifi_enabled re-toggle at " + localAdbdAddr);
+                            lastLocalAdbdError = "";
+                            notifyStatusChanged();
+                            return true;
+                        }
+                        res = retryRes;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "adb_wifi_enabled re-toggle failed", t);
+                }
+            }
+
+            if (isPairingRequiredOutput(res.output)) {
+                lastLocalAdbdError = "証明書が未承認です — Step 2 でワイヤレスデバッグを再ペアリングしてください";
+            } else if (!wifiConnected) {
+                lastLocalAdbdError = "Wi-Fi 未接続のため自動復旧待機中（Wi-Fi 接続後に自動復帰します）";
+            } else if (!hasSecureSettings) {
+                lastLocalAdbdError = "自動復旧権限 (WRITE_SECURE_SETTINGS) 未付与 — Step 3 を一度実行してください";
+            } else if (osRejectedAutoEnable) {
+                lastLocalAdbdError = "OS がワイヤレスデバッグ自動ONを拒否（Wi-Fi の「このネットワークでは常に許可する」を確認）";
+            } else {
+                String summary = res.output != null ? res.output.trim() : "bootstrap failed";
+                if (summary.length() > 140) {
+                    summary = summary.substring(0, 140) + "...";
+                }
+                lastLocalAdbdError = summary;
+            }
+            Log.w(TAG, "Local ADBD auto-bootstrap pending: " + lastLocalAdbdError);
+            notifyStatusChanged();
+            return false;
         } finally {
             bootstrapInProgress.set(false);
         }

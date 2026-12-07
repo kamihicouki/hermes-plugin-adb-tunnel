@@ -444,3 +444,40 @@ func itoa(v int) string {
 	}
 	return string(buf[i:])
 }
+
+func TestWirelessConnectCandidatesPriorityAndDedup(t *testing.T) {
+	mockProps := func(prop string) string {
+		switch prop {
+		case "service.adb.tls.port":
+			return "41234"
+		case "service.adb.tcp.port":
+			return "5555"
+		default:
+			return ""
+		}
+	}
+
+	// auto,savedPort should prioritize current getprop TLS port before stale saved port.
+	got := wirelessConnectCandidates("auto,127.0.0.1:37777", mockProps)
+	want := []string{"127.0.0.1:41234", "127.0.0.1:5555", "127.0.0.1:37777"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("idx %d: got %s, want %s (full=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// Explicit port should come first, with getprop ports as deduplicated fallbacks.
+	got2 := wirelessConnectCandidates("127.0.0.1:39999", mockProps)
+	want2 := []string{"127.0.0.1:39999", "127.0.0.1:41234", "127.0.0.1:5555"}
+	if len(got2) != len(want2) {
+		t.Fatalf("got %v, want %v", got2, want2)
+	}
+	for i := range want2 {
+		if got2[i] != want2[i] {
+			t.Fatalf("idx %d: got %s, want %s (full=%v)", i, got2[i], want2[i], got2)
+		}
+	}
+}

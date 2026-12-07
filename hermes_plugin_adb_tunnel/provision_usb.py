@@ -381,6 +381,15 @@ def provision_usb_device(
                     verified = True
                     break
 
+    persistence_note = ""
+    if eff_mode == "local-adbd":
+        persistence_note = (
+            "非 root 端末は USB 経由のローカル ADBD 起動のみでは再起動後に停止します。"
+            "再起動後も永続的に自動復旧させるには、端末を Wi-Fi に接続してワイヤレスデバッグで"
+            "「このネットワークでは常に許可する」をチェックし、Hermes ADB Tunnel アプリ内の"
+            "「2. Pair Wireless Debugging」と「3. Bootstrap Local ADBD Now」を一度完了してください。"
+        )
+
     return {
         "ok": verified,
         "label": eff_label,
@@ -393,5 +402,6 @@ def provision_usb_device(
         "apk_installed": apk_installed,
         "target_addr": target_addr or f"127.0.0.1:{local_adbd_port_for_package(pkg)}",
         "keepalive_sec": keepalive_sec,
+        "persistence_note": persistence_note,
         "doctor": last_doctor,
     }
