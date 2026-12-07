@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from hermes_plugin_adb_tunnel.__main__ import main as cli_main
+from hermes_plugin_adb_tunnel.config import TunnelConfig, resolve_public_urls, save_runtime_metadata
 from hermes_plugin_adb_tunnel.http_ws import _render_enroll_page
 from hermes_plugin_adb_tunnel.provision_usb import (
     _quote_remote_path,
@@ -116,6 +117,46 @@ class ProvisionUsbTests(unittest.TestCase):
         self.assertEqual(captured["public_base_url"], "https://hermes.example.com")
         self.assertEqual(captured["cf_id"], "test-id")
         self.assertEqual(captured["cf_secret"], "test-secret")
+
+    def test_resolve_public_urls_re_derives_on_base_url_change_and_ignores_blank_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            from pathlib import Path
+
+            save_runtime_metadata(
+                Path(tmp),
+                {
+                    "public_base_url": "https://old.example.com",
+                    "public_endpoint": "wss://old.example.com/adb-tunnel/ws",
+                },
+            )
+            env = {
+                "HERMES_ADB_PUBLIC_ENDPOINT": "   ",
+                "HERMES_ADB_PUBLIC_BASE_URL": "https://new.example.com",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                ep, base = resolve_public_urls(
+                    explicit_endpoint=os.environ["HERMES_ADB_PUBLIC_ENDPOINT"].strip(),
+                    explicit_base_url=os.environ["HERMES_ADB_PUBLIC_BASE_URL"].strip(),
+                    runtime={
+                        "public_base_url": "https://old.example.com",
+                        "public_endpoint": "wss://old.example.com/adb-tunnel/ws",
+                    },
+                )
+            cfg = TunnelConfig(public_endpoint=ep, public_base_url=base)
+            self.assertEqual(cfg.resolved_public_base_url(), "https://new.example.com")
+            self.assertEqual(cfg.resolved_public_endpoint(), "wss://new.example.com/adb-tunnel/ws")
+
+            # Blank env must preserve runtime.json values when no new base URL is provided
+            ep2, base2 = resolve_public_urls(
+                explicit_endpoint="   ".strip(),
+                explicit_base_url="   ".strip(),
+                runtime={
+                    "public_base_url": "https://old.example.com",
+                    "public_endpoint": "wss://old.example.com/adb-tunnel/ws",
+                },
+            )
+            self.assertEqual(ep2, "wss://old.example.com/adb-tunnel/ws")
+            self.assertEqual(base2, "https://old.example.com")
 
 
 if __name__ == "__main__":

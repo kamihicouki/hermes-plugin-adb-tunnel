@@ -11,7 +11,7 @@ import signal
 
 import time
 
-from .config import TunnelConfig, default_state_dir, load_runtime_metadata
+from .config import TunnelConfig, default_state_dir, load_runtime_metadata, resolve_public_urls
 from .control import (
     audit_device_readiness,
     install_apk_over_adb_shell,
@@ -110,25 +110,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     state_dir = Path(args.state_dir).expanduser()
     rt = load_runtime_metadata(state_dir)
+    public_endpoint, public_base_url = resolve_public_urls(
+        explicit_endpoint=(
+            (args.public_endpoint or "").strip()
+            or os.environ.get("HERMES_ADB_PUBLIC_ENDPOINT", "").strip()
+        ),
+        explicit_base_url=(
+            (args.public_base_url or "").strip()
+            or os.environ.get("HERMES_ADB_PUBLIC_BASE_URL", "").strip()
+        ),
+        runtime=rt,
+    )
     cfg = TunnelConfig(
         listen_host=args.listen_host,
         listen_port=args.listen_port,
         http_listen_host=args.http_listen_host,
         http_listen_port=args.http_listen_port,
-        public_endpoint=(
-            args.public_endpoint
-            or os.environ.get("HERMES_ADB_PUBLIC_ENDPOINT", "").strip()
-            or str(rt.get("public_endpoint", "") or "")
-        ),
-        public_base_url=(
-            args.public_base_url
-            or os.environ.get("HERMES_ADB_PUBLIC_BASE_URL", "").strip()
-            or str(rt.get("public_base_url", "") or "")
-        ),
+        public_endpoint=public_endpoint,
+        public_base_url=public_base_url,
         apk_path=args.apk_path,
         enroll_mode=args.enroll_mode,
-        cf_access_client_id=args.cf_access_client_id or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_ID", "").strip(),
-        cf_access_client_secret=args.cf_access_client_secret or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_SECRET", "").strip(),
+        cf_access_client_id=(
+            (args.cf_access_client_id or "").strip()
+            or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_ID", "").strip()
+        ),
+        cf_access_client_secret=(
+            (args.cf_access_client_secret or "").strip()
+            or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_SECRET", "").strip()
+        ),
         require_cf_service_token=bool(
             args.require_cf_service_token
             or os.environ.get("HERMES_ADB_REQUIRE_CF_SERVICE_TOKEN", "").strip().lower() in ("1", "true", "yes")

@@ -44,7 +44,7 @@ hermes-adb-tunnel provision-usb --label scr01 --ssh-host hermes-host
 
 ### Deployment Templates & Environment Variables
 
-See `.env.example` for Cloudflare Access / public endpoint environment variables, and `deploy/` for systemd (`hermes-adb-tunnel.service.example`) and Cloudflare Tunnel (`cloudflared-config.example.yml`) templates.
+See `.env.example` for Cloudflare Access / public endpoint environment variables (when running the CLI manually instead of via systemd `EnvironmentFile`, load them first with `set -a; . ./.env; set +a`), and `deploy/` for systemd (`hermes-adb-tunnel.service.example`) and Cloudflare Tunnel (`cloudflared-config.example.yml`) templates.
 
 ### Connect ADB on Host
 
