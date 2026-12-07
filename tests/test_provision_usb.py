@@ -70,6 +70,8 @@ class ProvisionUsbTests(unittest.TestCase):
         self.assertIn("カメラなし / 無人モード (USB)", body)
         self.assertIn("hermes-adb-tunnel provision-usb --label scr01 --enroll-url https://example.com/adb-tunnel/enroll/tok", body)
         self.assertIn("panel-headless", body)
+        self.assertIn("再起動後もローカル ADB を永続維持するための重要ポイント", body)
+        self.assertIn("このネットワークでは常に許可する", body)
 
 
 if __name__ == "__main__":

@@ -302,16 +302,56 @@ func runWirelessPair(pairAddr, pairingCode, identityPath string) error {
 	return nil
 }
 
-func resolveWirelessConnectAddr(addr string) (string, error) {
-	trimmed := strings.TrimSpace(addr)
-	if trimmed != "" && trimmed != "auto" {
-		return trimmed, nil
-	}
-	for _, prop := range []string{"service.adb.tls.port", "service.adb.tcp.port"} {
-		val := getPropSafe(prop, "")
-		if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
-			return fmt.Sprintf("127.0.0.1:%d", p), nil
+func wirelessConnectCandidates(addr string, propLookup func(string) string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(cand string) {
+		c := strings.TrimSpace(cand)
+		if c == "" {
+			return
 		}
+		if _, ok := seen[c]; ok {
+			return
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	addProps := func() {
+		if propLookup == nil {
+			return
+		}
+		for _, prop := range []string{"service.adb.tls.port", "service.adb.tcp.port"} {
+			val := strings.TrimSpace(propLookup(prop))
+			if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
+				add(fmt.Sprintf("127.0.0.1:%d", p))
+			}
+		}
+	}
+
+	raw := strings.TrimSpace(addr)
+	if raw == "" || raw == "auto" {
+		addProps()
+		return out
+	}
+	for _, part := range strings.Split(raw, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "" || tok == "auto" {
+			addProps()
+			continue
+		}
+		add(tok)
+	}
+	// Always include current getprop ports as secondary candidates even if a stale port was passed.
+	addProps()
+	return out
+}
+
+func resolveWirelessConnectAddr(addr string) (string, error) {
+	cands := wirelessConnectCandidates(addr, func(prop string) string {
+		return getPropSafe(prop, "")
+	})
+	if len(cands) > 0 {
+		return cands[0], nil
 	}
 	return "", errors.New("active Wireless Debugging port not found (service.adb.tls.port unset)")
 }
@@ -619,7 +659,7 @@ func scanLocalWirelessAdbPort(ident *wirelessIdentity, minPort, maxPort, skipPor
 	if certRejected.Load() {
 		return "", wirelessPairingRequiredError(errors.New("tls: unknown certificate"))
 	}
-	return "", fmt.Errorf("active Wireless Debugging port not found on 127.0.0.1:%d-%d", minPort, maxPort)
+	return "", fmt.Errorf("WIRELESS_DEBUGGING_INACTIVE: active Wireless Debugging port not found on 127.0.0.1:%d-%d (ensure Wi-Fi is connected and Wireless Debugging is enabled with 'Always allow on this network')", minPort, maxPort)
 }
 
 // runWirelessBootstrap connects to Android's local adbd over TLS 1.3 (A_STLS),
@@ -687,18 +727,23 @@ func runWirelessBootstrap(
 	var usedAddr string
 	var lastErr error
 
-	// 1. Try explicit address (from NSD, saved port, or manual input) or getprop first.
-	if resolved, rerr := resolveWirelessConnectAddr(connectAddr); rerr == nil {
-		if shellOut, serr := runAdbShellCommandOverTLS(resolved, ident, script.String()); serr == nil {
+	// 1. Try candidate addresses in priority order (explicit/NSD, getprop service.adb.tls.port, saved port).
+	candidates := wirelessConnectCandidates(connectAddr, func(prop string) string {
+		return getPropSafe(prop, "")
+	})
+	if len(candidates) == 0 {
+		lastErr = errors.New("active Wireless Debugging port not found (service.adb.tls.port unset)")
+	}
+	for _, cand := range candidates {
+		if shellOut, serr := runAdbShellCommandOverTLS(cand, ident, script.String()); serr == nil {
 			out = shellOut
-			usedAddr = resolved
+			usedAddr = cand
+			break
 		} else if isWirelessCertRejectedError(serr) {
 			return wirelessPairingRequiredError(serr)
 		} else {
 			lastErr = serr
 		}
-	} else {
-		lastErr = rerr
 	}
 
 	// 2. Fallback: fast concurrent loopback scan (works after reboot on mDNS-silent devices).

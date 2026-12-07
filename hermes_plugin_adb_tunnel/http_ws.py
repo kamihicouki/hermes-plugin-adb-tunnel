@@ -342,6 +342,15 @@ def _render_enroll_page(
         <li><strong>カメラなし / 無人モード:</strong> 端末を PC に USB デバッグ接続し、上の <code>provision-usb</code> コマンドを実行します（APK 導入・省電力設定・ペアリング・疎通確認まで自動完了）。</li>
       </ol>
     </div>
+    <div class="card">
+      <strong>再起動後もローカル ADB を永続維持するための重要ポイント</strong>
+      <ol>
+        <li><strong>「このネットワークでは常に許可する」を必ず ON:</strong> 開発者向けオプション → ワイヤレスデバッグを有効化する際、Wi-Fi ネットワークの許可ダイアログで必ずチェックを入れてください（未チェックだと再起動後に OS が自動起動を拒否します）。</li>
+        <li><strong>再起動直後の自動復旧には Wi-Fi が必要:</strong> Android 11+ の仕様上、再起動後の自動ブートストラップは許可済み Wi-Fi 接続時に実行されます（一度ローカル ADB が起動すれば、その後は LTE/モバイル回線のみでも維持されます）。</li>
+        <li><strong>非 root 端末で <code>provision-usb</code> を使った場合:</strong> USB 登録直後はそのまま接続できますが、再起動後も自動復旧させるには Wi-Fi 接続状態でアプリ内の「2. Pair Wireless Debugging」と「3. Bootstrap Local ADBD Now」を一度だけ完了してください。</li>
+        <li><strong>バッテリー最適化の解除:</strong> アプリ内の「Allow Unrestricted Battery (Doze)」を許可しておくと長時間安定稼働します。</li>
+      </ol>
+    </div>
   </div>
   <script>
     (function() {{
