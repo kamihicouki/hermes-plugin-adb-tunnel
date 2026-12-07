@@ -29,6 +29,8 @@ python -m hermes_plugin_adb_tunnel \
   serve
 ```
 
+> Note: Explicit `--public-endpoint` / `--public-base-url` flags take precedence over `HERMES_ADB_PUBLIC_*` environment variables. If you load `.env` manually (`set -a; . ./.env; set +a`), omit those two CLI flags so the environment values take effect.
+
 ### Issue a 1-QR Onboarding Link
 
 ```bash
