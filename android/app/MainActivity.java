@@ -144,6 +144,9 @@ public class MainActivity extends Activity {
         Button dozeBtn = makeButton("Allow Unrestricted Battery (Doze)", v -> requestIgnoreBatteryOptimizations());
         root.addView(dozeBtn);
 
+        Button guideBtn = makeButton("再起動後も永続維持する手順ガイド (Persistent ADB)", v -> showPersistentAdbGuideDialog());
+        root.addView(guideBtn);
+
         Button startBtn = makeButton("Start / Restart Tunnel", v -> startRelayService());
         root.addView(startBtn);
 
@@ -343,7 +346,12 @@ public class MainActivity extends Activity {
                 bootstrapBtn.setEnabled(true);
                 refreshUi();
                 if (res.ok) {
-                    Toast.makeText(this, "Local ADBD running on " + localAddr, Toast.LENGTH_LONG).show();
+                    boolean hasSecure = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
+                            == PackageManager.PERMISSION_GRANTED;
+                    String msg = hasSecure
+                            ? "Local ADBD 起動完了 (" + localAddr + ")。再起動後の自動復旧も有効です（Wi-Fi 接続＋常に許可が必要）。"
+                            : "Local ADBD 起動完了 (" + localAddr + ")。";
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
                     startRelayService();
                 } else {
                     Log.w("HermesAdbBootstrap", res.output);
@@ -406,6 +414,33 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void showPersistentAdbGuideDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("再起動後もローカルADBを永続維持する手順")
+                .setMessage(
+                        "非 root の Android 11+ 端末で再起動後もローカル ADB を自動復旧させるには、以下の 4 点を一度だけ完了してください。\n\n"
+                        + "1. サーバー登録 (Step 1)\n"
+                        + "   1-QR スキャンまたは URI で Hermes サーバーとペアリングします。\n\n"
+                        + "2. ワイヤレスデバッグのペアリング (Step 2)\n"
+                        + "   ※ PC から provision-usb で登録した端末も、再起動後の自動復旧にはこの 1 回が必須です。\n"
+                        + "   Wi-Fi に接続し、「2. Pair Wireless Debugging」から 6 桁コードを入力してください。\n\n"
+                        + "3. Wi-Fi の「このネットワークでは常に許可する」を ON\n"
+                        + "   開発者向けオプション → ワイヤレスデバッグを ON にする際、必ず『このネットワークでは常に許可する』にチェックを入れてください。\n"
+                        + "   ※ OS 仕様上、再起動直後の自動復旧は許可済み Wi-Fi 接続時に実行されます（一度起動すればその後は LTE のみでも維持されます）。\n\n"
+                        + "4. Bootstrap (Step 3) とバッテリー制限解除\n"
+                        + "   「3. Bootstrap Local ADBD Now」で自動復旧権限 (WRITE_SECURE_SETTINGS) を付与し、「Allow Unrestricted Battery」を許可すると完了です。"
+                )
+                .setPositiveButton("OK", null)
+                .setNeutralButton("開発者向けオプションを開く", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+                    } catch (Throwable t) {
+                        Toast.makeText(this, "設定 -> 開発者向けオプション -> ワイヤレスデバッグを開いてください", Toast.LENGTH_LONG).show();
+                    }
+                })
+                .show();
+    }
+
     private void requestIgnoreBatteryOptimizations() {
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -443,26 +478,39 @@ public class MainActivity extends Activity {
         refreshUi();
     }
 
-    private void updateReadinessBanner(Provision.Config cfg, boolean tunnelConnected, boolean adbdAlive, boolean hasWireless, boolean externalAdbd, String targetAddr) {
+    private void updateReadinessBanner(Provision.Config cfg, boolean tunnelConnected, boolean adbdAlive, boolean hasWireless, boolean hasSecureSettings, boolean wifiConnected, boolean externalAdbd, String targetAddr) {
         if (cfg == null) {
             readinessView.setBackgroundColor(0xFF4E342E);
-            readinessView.setText("Hermes Control: NOT READY\nNext: Tap '1. Scan 1-QR / Pairing QR' or open the 1-QR link");
+            readinessView.setText("Hermes Control: NOT READY\n次へ: 「1. Scan 1-QR / Pairing QR」でサーバーと接続してください");
             return;
         }
         if (tunnelConnected && adbdAlive) {
+            if (!externalAdbd && (!hasWireless || !hasSecureSettings)) {
+                readinessView.setBackgroundColor(0xFF795548);
+                readinessView.setText("Hermes Control: 稼働中 (127.0.0.1:" + cfg.assignedPort + ") — 要永続化設定\n"
+                        + "現在は接続中ですが、再起動後に自動復旧させるには Wi-Fi 接続状態で Step 2 (ワイヤレスデバッグ登録) と Step 3 を一度完了してください。");
+                return;
+            }
             readinessView.setBackgroundColor(0xFF1B5E20);
-            readinessView.setText("Hermes Control: READY (127.0.0.1:" + cfg.assignedPort + ")\nTunnel connected and ADB target (" + targetAddr + ") running");
+            readinessView.setText("Hermes Control: READY (127.0.0.1:" + cfg.assignedPort + ")\n"
+                    + "Tunnel 接続済 & ADB (" + targetAddr + ") 稼働中"
+                    + (externalAdbd ? "" : " ・ 再起動自動復旧 ON (許可済み Wi-Fi 接続時)"));
             return;
         }
         readinessView.setBackgroundColor(0xFF5D4037);
         if (externalAdbd && !adbdAlive) {
             readinessView.setText("Hermes Control: NOT READY (System ADB stopped on " + targetAddr + ")\nEnable TCP ADB on " + targetAddr);
         } else if (!adbdAlive && !hasWireless) {
-            readinessView.setText("Hermes Control: NOT READY (LocalADB stopped)\nNext: Tap '2. Pair Wireless Debugging (Notification)'");
+            readinessView.setText("Hermes Control: NOT READY (LocalADB 停止中 / 未ペアリング)\n"
+                    + "次へ: Wi-Fi に接続し「2. Pair Wireless Debugging」を完了してください（再起動後の自動復旧に必須）");
+        } else if (!adbdAlive && !wifiConnected) {
+            readinessView.setText("Hermes Control: NOT READY (LocalADB 停止中 / Wi-Fi 未接続)\n"
+                    + "再起動後の自動復旧には許可済み Wi-Fi への接続が必要です。Wi-Fi に繋ぐと自動で再開します。");
         } else if (!adbdAlive) {
-            readinessView.setText("Hermes Control: NOT READY (LocalADB stopped)\nNext: Tap '3. Bootstrap Local ADBD Now'");
+            readinessView.setText("Hermes Control: NOT READY (LocalADB 停止中)\n"
+                    + "次へ: Wi-Fi で「このネットワークでは常に許可する」を確認し、「3. Bootstrap Local ADBD Now」をタップ");
         } else {
-            readinessView.setText("Hermes Control: NOT READY (Tunnel offline)\nNext: Tap 'Start / Restart Tunnel'");
+            readinessView.setText("Hermes Control: NOT READY (Tunnel offline)\n次へ: 「Start / Restart Tunnel」をタップしてください");
         }
     }
 
@@ -472,17 +520,29 @@ public class MainActivity extends Activity {
         boolean hasWireless = Provision.hasWirelessIdentity(this);
         boolean hasSecureSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
                 == PackageManager.PERMISSION_GRANTED;
+        boolean wifiConnected = Provision.isWifiConnected(this);
         Provision.Config cfg = Provision.loadConfig(this);
         boolean externalAdbd = Provision.usesExternalAdbd(this, cfg);
         String targetAddr = Provision.effectiveTargetAddr(this, cfg);
         String tunnelStatus = RelayService.getCurrentStatus();
+        String lastAdbdErr = RelayService.getLastLocalAdbdError();
         boolean tunnelConnected = tunnelStatus != null && tunnelStatus.startsWith("Connected:");
+        String wirelessLine = externalAdbd
+                ? "DIRECT (" + targetAddr + ")"
+                : (hasWireless ? "PAIRED" : "NOT PAIRED (Step 2 必須)")
+                        + (hasSecureSettings ? " / Auto-Reboot ON" : " / Auto-Reboot OFF (Step 3 必須)");
+        String wifiLine = wifiConnected ? "CONNECTED (自動復旧可)" : "OFF (再起動後の自動復旧に Wi-Fi 必須)";
+        String errLine = (!externalAdbd && lastAdbdErr != null && !lastAdbdErr.isEmpty())
+                ? "\nNote:      " + lastAdbdErr
+                : "";
 
         statusView.setText(
                 "Tunnel:    " + tunnelStatus + "\n"
                         + "TargetADB: checking " + targetAddr + "...\n"
-                        + "Wireless:  " + (externalAdbd ? "DIRECT (" + targetAddr + ")" : (hasWireless ? "PAIRED" : "NOT PAIRED") + (hasSecureSettings ? " (Auto-Reboot ON)" : "")) + "\n"
+                        + "Wireless:  " + wirelessLine + "\n"
+                        + "Wi-Fi:     " + wifiLine + "\n"
                         + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
+                        + errLine
         );
 
         new Thread(() -> {
@@ -491,12 +551,17 @@ public class MainActivity extends Activity {
                     : Provision.pingLocalAdbd(this, targetAddr);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                updateReadinessBanner(cfg, tunnelConnected, adbdAlive, hasWireless, externalAdbd, targetAddr);
+                updateReadinessBanner(cfg, tunnelConnected, adbdAlive, hasWireless, hasSecureSettings, wifiConnected, externalAdbd, targetAddr);
+                String noteLine = (!adbdAlive && !externalAdbd && lastAdbdErr != null && !lastAdbdErr.isEmpty())
+                        ? "\nNote:      " + lastAdbdErr
+                        : "";
                 statusView.setText(
                         "Tunnel:    " + tunnelStatus + "\n"
                                 + "TargetADB: " + (adbdAlive ? ("RUNNING (" + targetAddr + ")") : ("STOPPED (" + targetAddr + ")")) + "\n"
-                                + "Wireless:  " + (externalAdbd ? "DIRECT (" + targetAddr + ")" : (hasWireless ? "PAIRED" : "NOT PAIRED") + (hasSecureSettings ? " (Auto-Reboot ON)" : "")) + "\n"
+                                + "Wireless:  " + wirelessLine + "\n"
+                                + "Wi-Fi:     " + wifiLine + "\n"
                                 + "Battery:   " + (dozeExempt ? "UNRESTRICTED" : "OPTIMIZED (tap below)")
+                                + noteLine
                 );
             });
         }).start();

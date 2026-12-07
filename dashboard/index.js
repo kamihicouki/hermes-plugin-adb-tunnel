@@ -399,6 +399,16 @@
                 health.android_version ? h("span", null, "Android " + health.android_version) : null,
                 h("span", { className: "opacity-60" }, "Checked: " + fmtTime(health.checked_at)),
                 health.error ? h("span", { className: "text-red-400" }, health.error) : null
+              ) : null,
+              (dev.online && health && health.adb_state === "offline") ? h("div", {
+                className: "text-xs p-2.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 leading-relaxed"
+              },
+                h("div", { className: "font-semibold mb-1" }, "再起動後のローカル ADB 未起動を検出（トンネルは接続中）"),
+                h("div", null,
+                  "端末側のローカル ADBD が停止しています。再起動後も永続的に自動復旧させるには、端末を Wi-Fi に接続したうえで Hermes ADB Tunnel アプリの ",
+                  "「2. Pair Wireless Debugging」（開発者向けオプションで「このネットワークでは常に許可する」にチェック）と ",
+                  "「3. Bootstrap Local ADBD Now」を一度完了してください。"
+                )
               ) : null
             );
           })
