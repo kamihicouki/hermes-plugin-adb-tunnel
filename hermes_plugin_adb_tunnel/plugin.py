@@ -4,10 +4,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import socket
 from typing import Any
 
-from .config import TunnelConfig, default_state_dir, load_runtime_metadata
+from .config import TunnelConfig, default_state_dir, load_runtime_metadata, resolve_public_urls
 from .control import query_control_socket
 from .server import AdbTunnelServer
 
@@ -40,18 +41,31 @@ def _config_from_ctx(ctx: Any) -> TunnelConfig:
     listen_port = _parse_optional_int(ctx.get_config("listen_port", 2222), 2222)
     http_listen_host = str(ctx.get_config("http_listen_host", "127.0.0.1") or "127.0.0.1")
     http_listen_port = _parse_optional_int(ctx.get_config("http_listen_port", 0), 0)
-    public_endpoint = str(
-        ctx.get_config("public_endpoint", "") or rt.get("public_endpoint", "") or ""
-    ).strip()
-    public_base_url = str(
-        ctx.get_config("public_base_url", "") or rt.get("public_base_url", "") or ""
-    ).strip()
+    public_endpoint, public_base_url = resolve_public_urls(
+        explicit_endpoint=(
+            str(ctx.get_config("public_endpoint", "") or "").strip()
+            or os.environ.get("HERMES_ADB_PUBLIC_ENDPOINT", "").strip()
+        ),
+        explicit_base_url=(
+            str(ctx.get_config("public_base_url", "") or "").strip()
+            or os.environ.get("HERMES_ADB_PUBLIC_BASE_URL", "").strip()
+        ),
+        runtime=rt,
+    )
     apk_path = str(ctx.get_config("apk_path", "") or "").strip()
-    enroll_mode = str(
-        ctx.get_config("enroll_mode", "") or rt.get("enroll_mode", "landing") or "landing"
-    ).strip()
-    cf_access_client_id = str(ctx.get_config("cf_access_client_id", "") or "").strip()
-    cf_access_client_secret = str(ctx.get_config("cf_access_client_secret", "") or "").strip()
+    enroll_mode = (
+        str(ctx.get_config("enroll_mode", "") or "").strip()
+        or str(rt.get("enroll_mode", "") or "").strip()
+        or "landing"
+    )
+    cf_access_client_id = (
+        str(ctx.get_config("cf_access_client_id", "") or "").strip()
+        or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_ID", "").strip()
+    )
+    cf_access_client_secret = (
+        str(ctx.get_config("cf_access_client_secret", "") or "").strip()
+        or os.environ.get("HERMES_ADB_CF_ACCESS_CLIENT_SECRET", "").strip()
+    )
     require_cf_service_token = bool(ctx.get_config("require_cf_service_token", False))
     port_start = _parse_optional_int(ctx.get_config("port_range_start", 15401), 15401)
     port_end = _parse_optional_int(ctx.get_config("port_range_end", 15499), 15499)

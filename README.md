@@ -29,6 +29,8 @@ python -m hermes_plugin_adb_tunnel \
   serve
 ```
 
+> Note: Explicit `--public-endpoint` / `--public-base-url` flags take precedence over `HERMES_ADB_PUBLIC_*` environment variables. If you load `.env` manually (`set -a; . ./.env; set +a`), omit those two CLI flags so the environment values take effect.
+
 ### Issue a 1-QR Onboarding Link
 
 ```bash
@@ -41,6 +43,10 @@ hermes adb-tunnel pair --label my-device
 # Auto-detects non-root local-adbd vs rooted system-tcp (e.g. SCR01), installs APK, configures low-power settings, and verifies via doctor:
 hermes-adb-tunnel provision-usb --label scr01 --ssh-host hermes-host
 ```
+
+### Deployment Templates & Environment Variables
+
+See `.env.example` for Cloudflare Access / public endpoint environment variables (when running the CLI manually instead of via systemd `EnvironmentFile`, load them first with `set -a; . ./.env; set +a`), and `deploy/` for systemd (`hermes-adb-tunnel.service.example`) and Cloudflare Tunnel (`cloudflared-config.example.yml`) templates.
 
 ### Connect ADB on Host
 

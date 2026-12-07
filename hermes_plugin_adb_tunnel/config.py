@@ -106,6 +106,36 @@ def derive_ws_endpoint_from_base_url(base_url: str) -> str:
     return ""
 
 
+def resolve_public_urls(
+    *,
+    explicit_endpoint: str = "",
+    explicit_base_url: str = "",
+    runtime: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolves public_endpoint and public_base_url without letting stale derived runtime endpoints shadow a new base URL."""
+    rt = runtime or {}
+    clean_ep = (explicit_endpoint or "").strip()
+    clean_base = normalize_public_base_url(explicit_base_url or "")
+    rt_ep = str(rt.get("public_endpoint", "") or "").strip()
+    rt_base = normalize_public_base_url(str(rt.get("public_base_url", "") or ""))
+
+    base_url = clean_base or rt_base
+    if clean_ep:
+        endpoint = clean_ep
+    elif clean_base:
+        derived_new = derive_ws_endpoint_from_base_url(clean_base)
+        derived_rt = derive_ws_endpoint_from_base_url(rt_base)
+        if rt_ep and clean_base == rt_base:
+            endpoint = rt_ep
+        elif rt_ep and (not derived_new or (rt_ep != derived_rt and rt_base == "")):
+            endpoint = rt_ep
+        else:
+            endpoint = ""
+    else:
+        endpoint = rt_ep
+    return endpoint, base_url
+
+
 @dataclass
 class TunnelConfig:
     listen_host: str = "0.0.0.0"
