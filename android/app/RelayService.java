@@ -51,9 +51,11 @@ public class RelayService extends Service {
     public static final String EXTRA_PAIR_URI = "pair_uri";
     public static final String EXTRA_TARGET_ADDR = "target_addr";
     public static final String EXTRA_KEEPALIVE_SEC = "keepalive_sec";
+    public static final String EXTRA_USER_INITIATED = "user_initiated";
 
     private static volatile String currentStatus = "Stopped";
     private static volatile String lastLocalAdbdError = "";
+    private static volatile boolean offlineFallbackGaveUp = false;
     private static volatile boolean running = false;
 
     private final AtomicBoolean networkReady = new AtomicBoolean(false);
@@ -65,6 +67,7 @@ public class RelayService extends Service {
     private Thread localAdbdWatchdogThread;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private ConnectivityManager.NetworkCallback wifiTransportCallback;
     private String localAdbdAddr = "127.0.0.1:15555";
 
     public static String getCurrentStatus() {
@@ -77,6 +80,18 @@ public class RelayService extends Service {
 
     public static String getLastLocalAdbdError() {
         return lastLocalAdbdError;
+    }
+
+    public static boolean hasOfflineFallbackGivenUp() {
+        return offlineFallbackGaveUp;
+    }
+
+    public static void clearOfflineFallbackGiveUp() {
+        offlineFallbackGaveUp = false;
+    }
+
+    public static void markOfflineFallbackGaveUp() {
+        offlineFallbackGaveUp = true;
     }
 
     @Override
@@ -128,6 +143,10 @@ public class RelayService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (!running || (intent != null && intent.getBooleanExtra(EXTRA_USER_INITIATED, false))) {
+            offlineFallbackGaveUp = false;
+            wakeLocalAdbdWatchdog();
+        }
         running = true;
         BootRetryJobService.cancel(this);
         startForegroundWithNotification("Starting tunnel to " + cfg.endpoint);
@@ -172,9 +191,12 @@ public class RelayService extends Service {
 
             @Override
             public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !isLocalAdbdReachable()) {
-                    Log.i(TAG, "Wi-Fi transport active while Local ADBD is down; waking auto-recovery watchdog");
-                    wakeLocalAdbdWatchdog();
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    offlineFallbackGaveUp = false;
+                    if (!isLocalAdbdReachable()) {
+                        Log.i(TAG, "Wi-Fi transport active while Local ADBD is down; waking auto-recovery watchdog");
+                        wakeLocalAdbdWatchdog();
+                    }
                 }
             }
 
@@ -203,28 +225,47 @@ public class RelayService extends Service {
             Log.w(TAG, "NetworkCallback registration failed; assuming network available", t);
             networkReady.set(true);
         }
+        wifiTransportCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                offlineFallbackGaveUp = false;
+                if (!isLocalAdbdReachable()) {
+                    Log.i(TAG, "Wi-Fi network attached (including offline/captive AP); waking auto-recovery watchdog");
+                    wakeLocalAdbdWatchdog();
+                }
+            }
+        };
+        try {
+            NetworkRequest wifiReq = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build();
+            connectivityManager.registerNetworkCallback(wifiReq, wifiTransportCallback);
+        } catch (Throwable t) {
+            Log.w(TAG, "Wi-Fi transport callback registration skipped", t);
+        }
     }
 
     private void unregisterNetworkCallback() {
-        if (connectivityManager != null && networkCallback != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(networkCallback);
-            } catch (Throwable ignored) {
+        if (connectivityManager != null) {
+            if (networkCallback != null) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(networkCallback);
+                } catch (Throwable ignored) {
+                }
+                networkCallback = null;
             }
-            networkCallback = null;
+            if (wifiTransportCallback != null) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(wifiTransportCallback);
+                } catch (Throwable ignored) {
+                }
+                wifiTransportCallback = null;
+            }
         }
     }
 
     private boolean isWifiConnected() {
-        if (connectivityManager == null) {
-            return false;
-        }
-        Network active = connectivityManager.getActiveNetwork();
-        if (active == null) {
-            return false;
-        }
-        NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(active);
-        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        return Provision.isWifiConnected(this);
     }
 
     private boolean isLocalAdbdReachable() {
@@ -262,6 +303,7 @@ public class RelayService extends Service {
 
     private boolean ensureLocalAdbd() {
         if (isLocalAdbdReachable()) {
+            offlineFallbackGaveUp = false;
             if (!lastLocalAdbdError.isEmpty()) {
                 lastLocalAdbdError = "";
                 notifyStatusChanged();
@@ -273,6 +315,7 @@ public class RelayService extends Service {
         }
         try {
             if (Provision.pingLocalAdbd(this, localAdbdAddr)) {
+                offlineFallbackGaveUp = false;
                 lastLocalAdbdError = "";
                 notifyStatusChanged();
                 return true;
@@ -286,6 +329,50 @@ public class RelayService extends Service {
             boolean hasSecureSettings = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
                     == PackageManager.PERMISSION_GRANTED;
             boolean wifiConnected = isWifiConnected();
+
+            // When Wi-Fi is not yet connected, wait briefly if client Wi-Fi is ON and associating,
+            // otherwise try the bounded one-shot LocalOnlyHotspot + 20ms adb_wifi_enabled=1 fallback
+            // and give up cleanly if this device/ROM does not allow Wi-Fi-less Wireless Debugging.
+            if (!wifiConnected) {
+                if (!hasSecureSettings) {
+                    lastLocalAdbdError = "Wi-Fi 未接続 ＆ WRITE_SECURE_SETTINGS 未付与のため自動復旧待機中";
+                    notifyStatusChanged();
+                    return false;
+                }
+                if (offlineFallbackGaveUp) {
+                    return false;
+                }
+                if (OfflineWirelessBootstrap.awaitPendingClientWifiIfEnabled(this)) {
+                    wifiConnected = true;
+                } else {
+                    Log.i(TAG, "Wi-Fi disconnected; trying one-shot offline LocalOnlyHotspot + adb_wifi_enabled fallback");
+                    OfflineWirelessBootstrap.Result offRes =
+                            OfflineWirelessBootstrap.tryBootstrapWithoutWifi(this, localAdbdAddr, false);
+                    if (offRes.wifiConnectedDuringGrace) {
+                        wifiConnected = true;
+                    } else if (offRes.ok) {
+                        offlineFallbackGaveUp = false;
+                        lastLocalAdbdError = "";
+                        Log.i(TAG, "Local UID 2000 ADBD bootstrapped WITHOUT Wi-Fi at " + localAdbdAddr);
+                        notifyStatusChanged();
+                        return true;
+                    } else {
+                        offlineFallbackGaveUp = true;
+                        if (isPairingRequiredOutput(offRes.detail)) {
+                            lastLocalAdbdError = "証明書が未承認です — Step 2 でワイヤレスデバッグを再ペアリングしてください";
+                        } else if (offRes.missingHotspotPermission) {
+                            lastLocalAdbdError = "Wi-Fi OFF 裏技起動を諦めて待機中（NEARBY_WIFI_DEVICES 未付与 / 許可済み Wi-Fi 接続時に自動復旧）";
+                        } else {
+                            lastLocalAdbdError = "Wi-Fi OFF 裏技起動に非対応のため諦めて待機中（許可済み Wi-Fi 接続時に自動復旧します）";
+                        }
+                        Log.w(TAG, "Offline Wi-Fi-less ADB bootstrap unsupported or failed; giving up cleanly until Wi-Fi connects ("
+                                + offRes.detail + ")");
+                        notifyStatusChanged();
+                        return false;
+                    }
+                }
+            }
+
             try {
                 if (hasSecureSettings) {
                     Settings.Global.putLong(getContentResolver(), "adb_allowed_connection_time", 0L);
@@ -305,6 +392,7 @@ public class RelayService extends Service {
             Provision.ExecResult res = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
             if (res.ok) {
                 Log.i(TAG, "Local UID 2000 ADBD bootstrapped at " + localAdbdAddr);
+                offlineFallbackGaveUp = false;
                 lastLocalAdbdError = "";
                 notifyStatusChanged();
                 return true;
@@ -328,6 +416,7 @@ public class RelayService extends Service {
                         Provision.ExecResult retryRes = Provision.wirelessBootstrap(this, 0, localAdbdAddr);
                         if (retryRes.ok) {
                             Log.i(TAG, "Local UID 2000 ADBD bootstrapped after adb_wifi_enabled re-toggle at " + localAdbdAddr);
+                            offlineFallbackGaveUp = false;
                             lastLocalAdbdError = "";
                             notifyStatusChanged();
                             return true;
@@ -341,8 +430,6 @@ public class RelayService extends Service {
 
             if (isPairingRequiredOutput(res.output)) {
                 lastLocalAdbdError = "証明書が未承認です — Step 2 でワイヤレスデバッグを再ペアリングしてください";
-            } else if (!wifiConnected) {
-                lastLocalAdbdError = "Wi-Fi 未接続のため自動復旧待機中（Wi-Fi 接続後に自動復帰します）";
             } else if (!hasSecureSettings) {
                 lastLocalAdbdError = "自動復旧権限 (WRITE_SECURE_SETTINGS) 未付与 — Step 3 を一度実行してください";
             } else if (osRejectedAutoEnable) {
@@ -378,7 +465,8 @@ public class RelayService extends Service {
         boolean lastKnownUp = isLocalAdbdReachable();
         while (running) {
             Provision.Config cfg = Provision.loadConfig(this);
-            boolean parkForever = !networkReady.get() || Provision.usesExternalAdbd(this, cfg);
+            boolean gaveUpWaitingForWifi = !isLocalAdbdReachable() && !isWifiConnected() && offlineFallbackGaveUp;
+            boolean parkForever = !networkReady.get() || Provision.usesExternalAdbd(this, cfg) || gaveUpWaitingForWifi;
             synchronized (watchdogLock) {
                 try {
                     if (parkForever) {
@@ -500,6 +588,7 @@ public class RelayService extends Service {
 
     private void stopAll() {
         running = false;
+        offlineFallbackGaveUp = false;
         synchronized (networkLock) {
             networkLock.notifyAll();
         }

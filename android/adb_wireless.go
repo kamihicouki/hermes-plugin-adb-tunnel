@@ -708,6 +708,9 @@ func runWirelessBootstrap(
 		fmt.Fprintf(&script, "am set-standby-bucket %s active >/dev/null 2>&1 || true; ", appPkg)
 		fmt.Fprintf(&script, "pm grant %s android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true; ", appPkg)
 		fmt.Fprintf(&script, "pm grant %s android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true; ", appPkg)
+		fmt.Fprintf(&script, "pm grant %s android.permission.NEARBY_WIFI_DEVICES >/dev/null 2>&1 || true; ", appPkg)
+		fmt.Fprintf(&script, "pm grant %s android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true; ", appPkg)
+		fmt.Fprintf(&script, "pm grant %s android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true; ", appPkg)
 	}
 	script.WriteString("settings put global adb_allowed_connection_time 0 >/dev/null 2>&1 || true; ")
 	script.WriteString("settings put global settings_enable_monitor_phantom_procs false >/dev/null 2>&1 || true; ")

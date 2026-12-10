@@ -3,7 +3,9 @@
 
 package dev.hermes.adbtunnel;
 
+import android.Manifest;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -169,10 +171,26 @@ public final class Provision {
         return wirelessKeyFile(ctx).isFile();
     }
 
+    @SuppressWarnings("deprecation")
     public static boolean isWifiConnected(Context ctx) {
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
             return false;
+        }
+        try {
+            Network[] networks = cm.getAllNetworks();
+            if (networks != null) {
+                for (Network net : networks) {
+                    if (net == null) {
+                        continue;
+                    }
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
         Network active = cm.getActiveNetwork();
         if (active == null) {
@@ -180,6 +198,15 @@ public final class Provision {
         }
         NetworkCapabilities caps = cm.getNetworkCapabilities(active);
         return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+    }
+
+    public static boolean hasLocalHotspotPermission(Context ctx) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            return ctx.checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES")
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+        return ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
     }
 
     public static Config loadConfig(Context ctx) {
@@ -455,11 +482,16 @@ public final class Provision {
     }
 
     public static synchronized ExecResult wirelessBootstrap(Context ctx, int connectPort, String listenAddr) {
+        return wirelessBootstrap(ctx, connectPort, listenAddr, 3500L);
+    }
+
+    public static synchronized ExecResult wirelessBootstrap(
+            Context ctx, int connectPort, String listenAddr, long nsdTimeoutMs) {
         String target = "auto";
         if (connectPort > 0) {
             target = "127.0.0.1:" + connectPort;
         } else {
-            String discovered = discoverWirelessConnectAddr(ctx, 3500);
+            String discovered = nsdTimeoutMs > 0 ? discoverWirelessConnectAddr(ctx, nsdTimeoutMs) : null;
             int savedPort = ctx.getSharedPreferences(WIRELESS_PREFS, Context.MODE_PRIVATE)
                     .getInt(CONNECT_PORT, 0);
             if (discovered != null) {

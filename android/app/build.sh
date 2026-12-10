@@ -76,6 +76,7 @@ CP="${PLATFORM_JAR}:${BUILD_DIR}/libs/zxing-core.jar"
 echo "[3/6] Compiling Java sources..."
 javac --release 17 -cp "${CP}" -d "${BUILD_DIR}/classes" \
   "${SCRIPT_DIR}/Provision.java" \
+  "${SCRIPT_DIR}/OfflineWirelessBootstrap.java" \
   "${SCRIPT_DIR}/WirelessAdbPairingService.java" \
   "${SCRIPT_DIR}/BootReceiver.java" \
   "${SCRIPT_DIR}/BootRetryJobService.java" \

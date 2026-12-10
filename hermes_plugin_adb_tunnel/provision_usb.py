@@ -283,6 +283,9 @@ def provision_usb_device(
         f"am set-standby-bucket {pkg} active >/dev/null 2>&1 || true; "
         f"pm grant {pkg} android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true; "
         f"pm grant {pkg} android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true; "
+        f"pm grant {pkg} android.permission.NEARBY_WIFI_DEVICES >/dev/null 2>&1 || true; "
+        f"pm grant {pkg} android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true; "
+        f"pm grant {pkg} android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true; "
         "settings put global adb_allowed_connection_time 0 >/dev/null 2>&1 || true; "
         "settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true"
     )

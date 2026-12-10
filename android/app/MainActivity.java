@@ -156,9 +156,17 @@ public class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
 
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+        if (Build.VERSION.SDK_INT >= 33) {
+            java.util.List<String> missingPerms = new java.util.ArrayList<>();
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                missingPerms.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+            if (checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES") != PackageManager.PERMISSION_GRANTED) {
+                missingPerms.add("android.permission.NEARBY_WIFI_DEVICES");
+            }
+            if (!missingPerms.isEmpty()) {
+                requestPermissions(missingPerms.toArray(new String[0]), REQ_NOTIF);
+            }
         }
 
         handleIncomingIntent(getIntent());
@@ -337,26 +345,56 @@ public class MainActivity extends Activity {
             return;
         }
         bootstrapBtn.setEnabled(false);
-        statusView.setText("Bootstrapping local UID 2000 ADBD...");
+        final boolean tryOfflineFallback = connectPort <= 0
+                && !Provision.isWifiConnected(this)
+                && checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED;
+        statusView.setText(tryOfflineFallback
+                ? "Wi-Fi 未接続のためホットスポット裏技で Local ADBD 起動を試行中..."
+                : "Bootstrapping local UID 2000 ADBD...");
         new Thread(() -> {
             String localAddr = Provision.localAdbdAddrForPackage(this);
-            Provision.ExecResult res = Provision.wirelessBootstrap(this, connectPort, localAddr);
+            final Provision.ExecResult res;
+            if (tryOfflineFallback) {
+                RelayService.clearOfflineFallbackGiveUp();
+                OfflineWirelessBootstrap.Result offRes =
+                        OfflineWirelessBootstrap.tryBootstrapWithoutWifi(this, localAddr, false);
+                if (offRes.wifiConnectedDuringGrace) {
+                    res = Provision.wirelessBootstrap(this, 0, localAddr);
+                } else {
+                    res = new Provision.ExecResult(offRes.ok, offRes.detail);
+                }
+            } else {
+                res = Provision.wirelessBootstrap(this, connectPort, localAddr);
+            }
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 bootstrapBtn.setEnabled(true);
                 refreshUi();
                 if (res.ok) {
+                    RelayService.clearOfflineFallbackGiveUp();
                     boolean hasSecure = checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
                             == PackageManager.PERMISSION_GRANTED;
-                    String msg = hasSecure
-                            ? "Local ADBD 起動完了 (" + localAddr + ")。再起動後の自動復旧も有効です（Wi-Fi 接続＋常に許可が必要）。"
-                            : "Local ADBD 起動完了 (" + localAddr + ")。";
+                    String msg = tryOfflineFallback
+                            ? "Wi-Fi OFF 裏技で Local ADBD 起動に成功しました (" + localAddr + ")！"
+                            : (hasSecure
+                                    ? "Local ADBD 起動完了 (" + localAddr + ")。再起動後の自動復旧も有効です。"
+                                    : "Local ADBD 起動完了 (" + localAddr + ")。");
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
                     startRelayService();
                 } else {
                     Log.w("HermesAdbBootstrap", res.output);
                     if (isWirelessPairingRequiredError(res.output)) {
                         showWirelessPairingRequiredDialog(res.output);
+                    } else if (tryOfflineFallback) {
+                        RelayService.markOfflineFallbackGaveUp();
+                        refreshUi();
+                        new AlertDialog.Builder(this)
+                                .setTitle("Wi-Fi OFF 裏技起動に非対応")
+                                .setMessage("この端末・OS ビルドでは Wi-Fi 未接続状態でのワイヤレスデバッグ強制起動が拒否されました。\n\n"
+                                        + "無理なリトライは停止してバッテリー消費を防ぎます。許可済み Wi-Fi に接続すると自動で復旧します。\n\n"
+                                        + res.output)
+                                .setPositiveButton("OK", null)
+                                .show();
                     } else {
                         showWirelessPortDialog(res.output);
                     }
@@ -426,7 +464,7 @@ public class MainActivity extends Activity {
                         + "   Wi-Fi に接続し、「2. Pair Wireless Debugging」から 6 桁コードを入力してください。\n\n"
                         + "3. Wi-Fi の「このネットワークでは常に許可する」を ON\n"
                         + "   開発者向けオプション → ワイヤレスデバッグを ON にする際、必ず『このネットワークでは常に許可する』にチェックを入れてください。\n"
-                        + "   ※ OS 仕様上、再起動直後の自動復旧は許可済み Wi-Fi 接続時に実行されます（一度起動すればその後は LTE のみでも維持されます）。\n\n"
+                        + "   ※ Wi-Fi 完全 OFF で再起動した場合も、対応機種ではローカルホットスポット裏技で 1 回自動復旧を試行し、非対応機種ではバッテリー保護のため自動で諦めて Wi-Fi 接続まで待機します。\n\n"
                         + "4. Bootstrap (Step 3) とバッテリー制限解除\n"
                         + "   「3. Bootstrap Local ADBD Now」で自動復旧権限 (WRITE_SECURE_SETTINGS) を付与し、「Allow Unrestricted Battery」を許可すると完了です。"
                 )
@@ -463,6 +501,7 @@ public class MainActivity extends Activity {
         }
         Intent svc = new Intent(this, RelayService.class);
         svc.setAction(RelayService.ACTION_START);
+        svc.putExtra(RelayService.EXTRA_USER_INITIATED, true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(svc);
         } else {
@@ -531,7 +570,11 @@ public class MainActivity extends Activity {
                 ? "DIRECT (" + targetAddr + ")"
                 : (hasWireless ? "PAIRED" : "NOT PAIRED (Step 2 必須)")
                         + (hasSecureSettings ? " / Auto-Reboot ON" : " / Auto-Reboot OFF (Step 3 必須)");
-        String wifiLine = wifiConnected ? "CONNECTED (自動復旧可)" : "OFF (再起動後の自動復旧に Wi-Fi 必須)";
+        String wifiLine = wifiConnected
+                ? "CONNECTED (自動復旧可)"
+                : (RelayService.hasOfflineFallbackGivenUp()
+                        ? "OFF (裏技非対応のため待機中 — Wi-Fi 接続で自動復旧)"
+                        : "OFF (再起動時は裏技復旧を 1 回試行 / 非対応時は待機)");
         String errLine = (!externalAdbd && lastAdbdErr != null && !lastAdbdErr.isEmpty())
                 ? "\nNote:      " + lastAdbdErr
                 : "";
