@@ -78,6 +78,7 @@ class ProvisionUsbTests(unittest.TestCase):
         self.assertIn("panel-headless", body)
         self.assertIn("再起動後もローカル ADB を永続維持するための重要ポイント", body)
         self.assertIn("このネットワークでは常に許可する", body)
+        self.assertIn("一時ローカルホットスポット裏技で 1 回のみ自動復旧を試行", body)
 
     def test_quote_remote_path_preserves_home_expansion(self) -> None:
         self.assertEqual(_quote_remote_path("~"), '"$HOME"')
